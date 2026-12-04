@@ -85,10 +85,10 @@ int main(int argc, char* argv[]) {
     base.ac_cfg.critic_layers = { 576 };
     base.ac_cfg.use_layer_norm = true;
 
-    // Dual-T4 Kaggle rollout & batch setup (learner/TCERN on cuda:0, RolloutBuffer/PFSP on cuda:1).
-    base.target_steps_per_update = 200'000;
-    base.num_minibatches = 4;
-    base.target_steps_per_agent = 160;
+    // Dual-T4 Kaggle rollout & batch setup (25k minibatch throughout = 12.5k rows/GPU under data-parallel split).
+    base.target_steps_per_update = 50'000;
+    base.num_minibatches = 2;
+    base.target_steps_per_agent = 100;
     base.steps_per_checkpoint = 5'000'000;
     base.steps_per_log = 500'000;
 
@@ -128,10 +128,12 @@ int main(int argc, char* argv[]) {
             110'000'000LL,
             [](RunnerConfig& c) {
                 c.match_distributions = {{1, 1, 1.0f}};
+                c.target_steps_per_update = 50'000;
+                c.num_minibatches = 2; // 25k minibatch
                 c.setter_distributions = {
-                    {create_default_kickoff_setter(), 0.40f},
-                    {create_random_state_setter(true, true, true), 0.35f},
-                    {create_random_state_setter(true, true, false), 0.25f}
+                    {create_default_kickoff_setter(), 0.10f},
+                    {create_random_state_setter(true, true, true), 0.45f},
+                    {create_random_state_setter(true, true, false), 0.45f}
                 };
                 c.ppo_cfg.gae_gamma = 0.990f;
                 c.ppo_cfg.entropy_coef = 0.020f;
@@ -142,9 +144,11 @@ int main(int argc, char* argv[]) {
             1'610'000'000LL,
             [](RunnerConfig& c) {
                 c.match_distributions = {{1, 1, 1.0f}};
+                c.target_steps_per_update = 100'000;
+                c.num_minibatches = 4; // 25k minibatch
                 c.setter_distributions = {
-                    {create_default_kickoff_setter(), 0.40f},
-                    {create_random_state_setter(true, true, true), 0.35f},
+                    {create_default_kickoff_setter(), 0.50f},
+                    {create_random_state_setter(true, true, true), 0.25f},
                     {create_random_state_setter(true, true, false), 0.25f}
                 };
                 // Replace Phase 1 rewards (drop FaceBall & VelocityToBall) with Phase 2 reward stack; same hyperparams.
