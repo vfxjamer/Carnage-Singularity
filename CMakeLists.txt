@@ -78,6 +78,8 @@ if(BUILD_RUST_BRIDGE)
         src/reward/touch_ball.cpp
         src/reward/velocity_to_ball.cpp
         src/reward/velocity_ball_to_goal.cpp
+        src/reward/face_ball.cpp
+        src/reward/air_reward.cpp
         src/rl/rating.cpp
         src/rl/eval_ledger.cpp
         src/rl/rollout_buffer.cpp

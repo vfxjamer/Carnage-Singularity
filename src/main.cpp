@@ -95,21 +95,20 @@ int main(int argc, char* argv[]) {
     base.no_touch_timeout_seconds = 10.0f;
     base.episode_time_limit_seconds = 120.0f;
 
-    // Baseline rewards; custom championship rewards can be swapped in here before Stage 1 starts.
+    // Phase 1 rewards only (0 -> 110M inside 120B total 1v1 budget; 3v3 obs space maintained via max_players_per_team = 3).
     base.reward_entries = {
-        {"VelocityToBall", create_velocity_to_ball_reward(), 0.1f},
-        {"VelocityBallToGoal", create_velocity_ball_to_goal_reward(), 0.5f},
-        {"TouchBall", create_touch_ball_reward(), 1.0f},
-        {"Goal", create_goal_reward(), 50.0f, {.opp_scale = 1.0f}}
+        {"TouchBall", create_touch_ball_reward(), 50.0f},
+        {"VelocityToBall", create_velocity_to_ball_reward(), 5.0f},
+        {"FaceBall", create_face_ball_reward(), 1.0f},
+        {"Air", create_air_reward(), 0.15f}
     };
 
     base.metric_entries = {
         {"InAirRatio", create_in_air_ratio_metric()}
     };
 
-    // Muon on 2D hidden/attention weights, AdamW on stems/heads/vectors, conservative critic LR.
-    base.ppo_cfg.optimizer = OptimizerConfig::muon(3e-4f, 2.5e-4f, 0.01f);
-    base.ppo_cfg.optimizer.critic.with_lr(2e-4f);
+    // Phase 1 learning rate 2e-4 across Muon 2D weights and AdamW stems/heads/vectors.
+    base.ppo_cfg.optimizer = OptimizerConfig::muon(2e-4f, 2e-4f, 0.01f);
     base.ppo_cfg.epochs = 2;
     base.ppo_cfg.clip_ratio = 0.20f;
     base.ppo_cfg.value_coef = 0.50f;
@@ -122,10 +121,11 @@ int main(int argc, char* argv[]) {
     base.pfsp_cfg.versions = 5;
     base.eval_cfg.steps_per_eval = 50'000'000;
 
+    // Hardcoded 110M-step Phase 1 (1v1 only, 3v3-compatible 319-dim obs).
     const std::vector<TrainingStage> stages = {
         {
-            "Stage 1: 1v1 Foundation",
-            2'000'000'000LL,
+            "Stage 1: 1v1 Phase 1 (110M)",
+            110'000'000LL,
             [](RunnerConfig& c) {
                 c.match_distributions = {{1, 1, 1.0f}};
                 c.setter_distributions = {
@@ -135,40 +135,6 @@ int main(int argc, char* argv[]) {
                 };
                 c.ppo_cfg.gae_gamma = 0.990f;
                 c.ppo_cfg.entropy_coef = 0.050f;
-            }
-        },
-        {
-            "Stage 2: 1v1 Aerial & Control",
-            40'000'000'000LL,
-            [](RunnerConfig& c) {
-                c.match_distributions = {{1, 1, 1.0f}};
-                c.setter_distributions = {
-                    {create_default_kickoff_setter(), 0.35f},
-                    {create_random_state_setter(true, true, true), 0.25f},
-                    {create_random_state_setter(true, true, false), 0.40f}
-                };
-                c.ppo_cfg.gae_gamma = 0.995f;
-                c.ppo_cfg.entropy_coef = 0.030f;
-            }
-        },
-        {
-            "Stage 3: 1v1 High-Elo Grind",
-            90'000'000'000LL,
-            [](RunnerConfig& c) {
-                c.match_distributions = {{1, 1, 1.0f}};
-                c.ppo_cfg.gae_gamma = 0.997f;
-                c.ppo_cfg.entropy_coef = 0.020f;
-            }
-        },
-        {
-            "Stage 4: 1v1 Championship Polish",
-            120'000'000'000LL,
-            [](RunnerConfig& c) {
-                c.match_distributions = {{1, 1, 1.0f}};
-                c.ppo_cfg.gae_gamma = 0.998f;
-                c.ppo_cfg.entropy_coef = 0.015f;
-                c.ppo_cfg.clip_ratio = 0.15f;
-                c.ppo_cfg.lr_schedule = LrSchedule::linear(90'000'000'000LL, 118'000'000'000LL, 1.0f, 0.25f);
             }
         }
     };
