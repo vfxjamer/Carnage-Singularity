@@ -138,8 +138,8 @@ int main(int argc, char* argv[]) {
             }
         },
         {
-            "Stage 2: 1v1 SSL Mechanics",
-            20'000'000'000LL,
+            "Stage 2: 1v1 Aerial & Control",
+            40'000'000'000LL,
             [](RunnerConfig& c) {
                 c.match_distributions = {{1, 1, 1.0f}};
                 c.setter_distributions = {
@@ -152,56 +152,23 @@ int main(int argc, char* argv[]) {
             }
         },
         {
-            "Stage 3: 2v2 Championship",
-            35'000'000'000LL,
+            "Stage 3: 1v1 High-Elo Grind",
+            90'000'000'000LL,
             [](RunnerConfig& c) {
-                c.match_distributions = {
-                    {2, 2, 0.80f},
-                    {1, 1, 0.20f}
-                };
-                c.ppo_cfg.gae_gamma = 0.997f;
-                c.ppo_cfg.entropy_coef = 0.025f;
-            }
-        },
-        {
-            "Stage 4: 3v3 Championship",
-            50'000'000'000LL,
-            [](RunnerConfig& c) {
-                c.match_distributions = {
-                    {3, 3, 0.65f},
-                    {2, 2, 0.20f},
-                    {1, 1, 0.15f}
-                };
+                c.match_distributions = {{1, 1, 1.0f}};
                 c.ppo_cfg.gae_gamma = 0.997f;
                 c.ppo_cfg.entropy_coef = 0.020f;
             }
         },
         {
-            "Stage 5: 1v2 Outnumbered",
-            100'000'000'000LL,
+            "Stage 4: 1v1 Championship Polish",
+            120'000'000'000LL,
             [](RunnerConfig& c) {
-                c.match_distributions = {
-                    {1, 2, 0.85f},
-                    {1, 1, 0.15f}
-                };
-                c.ppo_cfg.gae_gamma = 0.998f;
-                c.ppo_cfg.entropy_coef = 0.018f;
-            }
-        },
-        {
-            "Stage 6: 1v3 Championship Polish",
-            150'000'000'000LL,
-            [](RunnerConfig& c) {
-                c.match_distributions = {
-                    {1, 3, 0.85f},
-                    {1, 1, 0.05f},
-                    {2, 2, 0.05f},
-                    {3, 3, 0.05f}
-                };
+                c.match_distributions = {{1, 1, 1.0f}};
                 c.ppo_cfg.gae_gamma = 0.998f;
                 c.ppo_cfg.entropy_coef = 0.015f;
                 c.ppo_cfg.clip_ratio = 0.15f;
-                c.ppo_cfg.lr_schedule = LrSchedule::linear(100'000'000'000LL, 145'000'000'000LL, 1.0f, 0.25f);
+                c.ppo_cfg.lr_schedule = LrSchedule::linear(90'000'000'000LL, 118'000'000'000LL, 1.0f, 0.25f);
             }
         }
     };
