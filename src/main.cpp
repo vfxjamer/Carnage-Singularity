@@ -9,6 +9,7 @@
 #include "util/console.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -120,6 +121,14 @@ int main(int argc, char* argv[]) {
     base.pfsp_cfg.envs = 0.30f;
     base.pfsp_cfg.versions = 5;
     base.eval_cfg.steps_per_eval = 50'000'000;
+    base.stop_condition = [](const TelemetryPoint& tp, const RunnerConfig&) -> std::optional<std::string> {
+        for (const char* tag : {"Loss/Policy", "Loss/Value", "Loss/Entropy", "Value/Explained_Variance"}) {
+            if (const auto v = tp.find(tag); v.has_value() && !std::isfinite(*v)) {
+                return std::string("non-finite telemetry detected at ") + tag;
+            }
+        }
+        return std::nullopt;
+    };
 
     // Phase 1 (0 -> 110M) then Phase 2 (+1.5B -> 1.61B), 1v1 only with 3v3-compatible 319-dim obs.
     const std::vector<TrainingStage> stages = {

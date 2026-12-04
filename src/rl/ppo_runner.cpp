@@ -1258,8 +1258,17 @@ void PPORunner::run_training(int num_updates, const std::atomic<bool>& stop_flag
         trainer_->set_lr_scale(config_.ppo_cfg.lr_schedule.scale_at(global_step_));
         const auto metrics = trainer_->train_step(*buffer_);
 
+        const bool metrics_finite = std::isfinite(metrics.at("policy_loss"))
+                                 && std::isfinite(metrics.at("value_loss"))
+                                 && std::isfinite(metrics.at("explained_variance"));
+        if (!metrics_finite) {
+            warn("Training produced non-finite metrics (policy_loss/value_loss/explained_variance); stopping without saving a corrupted checkpoint.",
+                 "Non-finite training state");
+            stop_reason_ = "non-finite training metrics";
+        }
+
         // Snapshot the freshly trained learner into the pool. Invalidates `opponent_picks`.
-        if (opponent_pool_ && global_step_ >= next_snapshot_step_) {
+        if (metrics_finite && opponent_pool_ && global_step_ >= next_snapshot_step_) {
             opponent_pool_->add(global_step_, actor_critic_);
             next_snapshot_step_ = (global_step_ / snapshot_interval + 1) * snapshot_interval;
         }
@@ -1338,10 +1347,13 @@ void PPORunner::run_training(int num_updates, const std::atomic<bool>& stop_flag
         }
 
 
-        if (checkpoint_interval > 0 && global_step_ >= next_checkpoint_step_) {
+        if (metrics_finite && checkpoint_interval > 0 && global_step_ >= next_checkpoint_step_) {
             save_checkpoint(checkpoint_dir);
             last_checkpoint_step_ = global_step_;
             next_checkpoint_step_ = (global_step_ / checkpoint_interval + 1) * checkpoint_interval;
+        }
+        if (!metrics_finite) {
+            break;
         }
     }
 
@@ -1350,8 +1362,8 @@ void PPORunner::run_training(int num_updates, const std::atomic<bool>& stop_flag
         write_log_window();
     }
 
-    // Skip the final save if the last update already wrote this checkpoint.
-    if (global_step_ != last_checkpoint_step_) {
+    // Skip the final save if the last update already wrote it or the run halted due to non-finite state.
+    if (global_step_ != last_checkpoint_step_ && stop_reason_ != std::optional<std::string>("non-finite training metrics")) {
         save_checkpoint(checkpoint_dir);
     }
 

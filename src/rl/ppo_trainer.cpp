@@ -78,19 +78,38 @@ PPOTrainer::PPOTrainer(PPOConfig config, ActorCritic actor_critic, torch::Device
     }
 
     config_.lr_schedule.validate();
-    lr_scale_ = torch::ones({}, torch::TensorOptions().device(device_).dtype(torch::kFloat32));
-    optimizers_ = build_optimizers(layout, config_.optimizer, lr_scale_);
-    amp_loss_scale_ = (preferred_amp_dtype(device_) == torch::kFloat16) ? 64.0f : 1.0f;
+    {
+        c10::cuda::OptionalCUDAGuard train_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
+        const auto scalar_f32 = torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+        const auto scalar_i32 = torch::TensorOptions().device(device_).dtype(torch::kInt32);
+        base_lr_scale_ = torch::ones({}, scalar_f32);
+        lr_scale_ = torch::ones({}, scalar_f32);
+        optimizers_ = build_optimizers(layout, config_.optimizer, lr_scale_);
+
+        use_amp_scaler_ = (preferred_amp_dtype(device_) == torch::kFloat16);
+        grad_scale_ = torch::full({}, use_amp_scaler_ ? 4.0f : 1.0f, scalar_f32);
+        growth_tracker_ = torch::zeros({}, scalar_i32);
+        found_inf_ = torch::zeros({}, scalar_f32);
+        pri_unscale_factor_ = torch::ones({}, scalar_f32);
+        sec_weight_factor_ = torch::ones({}, scalar_f32);
+    }
     configure_fast_cuda_paths(device_, secondary_device);
 
     grads_.reserve(params_.size());
     {
         c10::cuda::OptionalCUDAGuard train_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
+        int64_t pri_total_numel = 0;
+        for (const auto& p : params_) {
+            pri_total_numel += p.numel();
+        }
+        flat_pri_grads_ = torch::zeros({pri_total_numel}, torch::TensorOptions().device(device_).dtype(torch::kFloat32));
+        torch::NoGradGuard no_grad;
+        int64_t off = 0;
         for (auto& p : params_) {
-            if (!p.grad().defined()) {
-                p.mutable_grad() = torch::zeros_like(p);
-            }
+            const int64_t n = p.numel();
+            p.mutable_grad() = flat_pri_grads_.narrow(0, off, n).view(p.sizes());
             grads_.push_back(p.grad());
+            off += n;
         }
     }
 
@@ -101,6 +120,7 @@ PPOTrainer::PPOTrainer(PPOConfig config, ActorCritic actor_critic, torch::Device
         sec_device_ = *secondary_device;
 
         c10::cuda::OptionalCUDAGuard sec_guard(sec_device_);
+        sec_grad_scale_ = torch::full({}, use_amp_scaler_ ? 4.0f : 1.0f, torch::TensorOptions().device(sec_device_).dtype(torch::kFloat32));
         for (const auto& info : sec_actor_critic_->parameter_layout()) {
             sec_params_.push_back(info.tensor);
         }
@@ -161,6 +181,7 @@ PPOTrainer::PPOTrainer(PPOConfig config, ActorCritic actor_critic, torch::Device
 
 void PPOTrainer::set_lr_scale(float scale) {
     if (scale != lr_scale_value_) {
+        base_lr_scale_.fill_(scale);
         lr_scale_.fill_(scale);
         lr_scale_value_ = scale;
     }
@@ -230,6 +251,7 @@ void PPOTrainer::graph_safe_clip_grad_norm(const std::vector<torch::Tensor>& gra
 
 void PPOTrainer::forward_backward_on(
     ActorCritic& model, std::vector<torch::Tensor>& params, torch::Device dev,
+    const torch::Tensor& loss_scale,
     const torch::Tensor& mb_obs, const torch::Tensor& mb_actions, const torch::Tensor& mb_masks,
     const torch::Tensor& mb_old_log_probs, const torch::Tensor& mb_advantages, const torch::Tensor& mb_returns,
     torch::Tensor& out_policy_loss, torch::Tensor& out_approx_kl, torch::Tensor& out_clip_fraction,
@@ -271,7 +293,7 @@ void PPOTrainer::forward_backward_on(
     for (auto& p : params) {
         p.mutable_grad().zero_();
     }
-    (loss * amp_loss_scale_).backward();
+    (loss * loss_scale).backward();
 }
 
 void PPOTrainer::pack_primary_params_comm(bool non_blocking) {
@@ -297,7 +319,7 @@ void PPOTrainer::execute_sec_minibatch_graph_logic() {
         }
     }
     forward_backward_on(
-        sec_actor_critic_, sec_params_, sec_device_,
+        sec_actor_critic_, sec_params_, sec_device_, sec_grad_scale_,
         sec_mb_obs_, sec_mb_actions_, sec_mb_action_masks_,
         sec_mb_old_log_probs_, sec_mb_advantages_, sec_mb_returns_,
         sec_policy_loss_, sec_approx_kl_, sec_clip_fraction_,
@@ -305,13 +327,12 @@ void PPOTrainer::execute_sec_minibatch_graph_logic() {
     );
     {
         torch::NoGradGuard no_grad;
-        const float inv_scale = 1.0f / amp_loss_scale_;
-        flat_sec_grads_comm_.copy_((flat_sec_grads_ * inv_scale).clamp(-65000.0f, 65000.0f), true);
+        // Preserve any Inf/NaN into FP16 comm so the primary GradScaler catches secondary overflow and skips cleanly.
+        flat_sec_grads_comm_.copy_(flat_sec_grads_ / sec_grad_scale_, true);
     }
 }
 
 void PPOTrainer::reduce_and_step_graph_logic() {
-    const float inv_scale = 1.0f / amp_loss_scale_;
     if (dual_gpu_train_) {
         {
             torch::NoGradGuard no_grad;
@@ -320,16 +341,46 @@ void PPOTrainer::reduce_and_step_graph_logic() {
         const float total_mb = static_cast<float>(pri_mb_size_ + sec_mb_size_);
         const float w0 = static_cast<float>(pri_mb_size_) / total_mb;
         const float w1 = static_cast<float>(sec_mb_size_) / total_mb;
-        torch::_foreach_mul_(grads_, w0 * inv_scale);
-        // `stage_grads_` was already divided by `amp_loss_scale_` before FP16 PCIe compression.
-        torch::_foreach_add_(grads_, stage_grads_, w1);
-    } else if (amp_loss_scale_ != 1.0f) {
-        torch::_foreach_mul_(grads_, inv_scale);
+
+        if (use_amp_scaler_) {
+            torch::NoGradGuard no_grad;
+            found_inf_.zero_();
+            pri_unscale_factor_.copy_(grad_scale_).reciprocal_().mul_(w0);
+            sec_weight_factor_.fill_(w1);
+            torch::_amp_foreach_non_finite_check_and_unscale_(grads_, found_inf_, pri_unscale_factor_);
+            torch::_amp_foreach_non_finite_check_and_unscale_(stage_grads_, found_inf_, sec_weight_factor_);
+
+            const torch::Tensor step_ok = (found_inf_ == 0.0f).to(torch::kFloat32);
+            flat_pri_grads_.nan_to_num_(0.0, 0.0, 0.0).mul_(step_ok);
+            flat_stage_grads_.nan_to_num_(0.0, 0.0, 0.0).mul_(step_ok);
+            torch::_foreach_add_(grads_, stage_grads_, 1.0f);
+            lr_scale_.copy_(base_lr_scale_).mul_(step_ok);
+        } else {
+            torch::_foreach_mul_(grads_, w0);
+            torch::_foreach_add_(grads_, stage_grads_, w1);
+            lr_scale_.copy_(base_lr_scale_);
+        }
+    } else if (use_amp_scaler_) {
+        torch::NoGradGuard no_grad;
+        found_inf_.zero_();
+        pri_unscale_factor_.copy_(grad_scale_).reciprocal_();
+        torch::_amp_foreach_non_finite_check_and_unscale_(grads_, found_inf_, pri_unscale_factor_);
+
+        const torch::Tensor step_ok = (found_inf_ == 0.0f).to(torch::kFloat32);
+        flat_pri_grads_.nan_to_num_(0.0, 0.0, 0.0).mul_(step_ok);
+        lr_scale_.copy_(base_lr_scale_).mul_(step_ok);
+    } else {
+        lr_scale_.copy_(base_lr_scale_);
     }
 
     graph_safe_clip_grad_norm(grads_, config_.max_grad_norm);
     for (const auto& opt : optimizers_) {
         opt->step();
+    }
+    if (use_amp_scaler_) {
+        torch::NoGradGuard no_grad;
+        torch::_amp_update_scale_(grad_scale_, growth_tracker_, found_inf_, /*growth=*/2.0, /*backoff=*/0.5, /*growth_interval=*/1000);
+        grad_scale_.clamp_(0.25f, 16.0f);
     }
     if (dual_gpu_train_) {
         pack_primary_params_comm(true);
@@ -338,7 +389,7 @@ void PPOTrainer::reduce_and_step_graph_logic() {
 
 void PPOTrainer::execute_minibatch_graph_logic() {
     forward_backward_on(
-        actor_critic_, params_, device_,
+        actor_critic_, params_, device_, grad_scale_,
         static_mb_obs_, static_mb_actions_, static_mb_action_masks_,
         static_mb_old_log_probs_, static_mb_advantages_, static_mb_returns_,
         static_policy_loss_, static_approx_kl_, static_clip_fraction_,
@@ -501,6 +552,7 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
                     const auto sec_stream = at::cuda::getCurrentCUDAStream(sec_device_.index());
                     inputs_ready_0.block(sec_stream);
                     torch::NoGradGuard no_grad;
+                    sec_grad_scale_.copy_(grad_scale_, true);
                     flat_sec_params_comm_.copy_(flat_pri_params_comm_, true);
                     sec_mb_obs_.copy_(stage_mb_obs_, true);
                     sec_mb_actions_.copy_(stage_mb_actions_, true);
@@ -528,6 +580,7 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
 
                     {
                         torch::NoGradGuard no_grad;
+                        sec_grad_scale_.copy_(grad_scale_, true);
                         flat_sec_params_comm_.copy_(flat_pri_params_comm_, true);
                     }
 
@@ -585,11 +638,14 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
             }
 
             if (!graph_captured_) {
-                // Save weights & optimizer state so warmup and graph capture leave zero drift.
+                // Save weights, optimizer state & GradScaler state so warmup and graph capture leave zero drift.
                 std::vector<torch::Tensor> train_state = params_;
                 for (const auto& [key, tensor] : optimizer_state()) {
                     train_state.push_back(tensor);
                 }
+                train_state.push_back(grad_scale_);
+                train_state.push_back(growth_tracker_);
+                train_state.push_back(lr_scale_);
                 std::vector<torch::Tensor> backups;
                 {
                     torch::NoGradGuard no_grad;
@@ -676,6 +732,7 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
 
                         c10::cuda::OptionalCUDAGuard sec_guard(sec_device_);
                         flat_sec_grads_.zero_();
+                        sec_grad_scale_.copy_(grad_scale_, false);
                         flat_sec_params_comm_.copy_(flat_pri_params_comm_, false);
                         flat_sec_params_.copy_(flat_sec_params_comm_, false);
                         int64_t off = 0;

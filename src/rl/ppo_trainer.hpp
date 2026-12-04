@@ -101,15 +101,25 @@ private:
 
     // One graph-safe optimizer per distinct spec. Together they cover every parameter exactly once.
     std::vector<std::unique_ptr<GraphSafeOptimizer>> optimizers_;
-    // Every learning rate is multiplied by it inside the training graph. See `set_lr_scale`.
+    // Every learning rate is multiplied by `lr_scale_` inside the training graph (masked by `step_ok` on overflow).
+    torch::Tensor base_lr_scale_;
     torch::Tensor lr_scale_;
     float lr_scale_value_ = 1.0f;
-    float amp_loss_scale_ = 1.0f;
+
+    // CUDA-Graph-safe dynamic GradScaler state for FP16 Tensor Cores (init 4.0f, clamped [0.25f, 16.0f]).
+    bool use_amp_scaler_ = false;
+    torch::Tensor grad_scale_;
+    torch::Tensor sec_grad_scale_;
+    torch::Tensor growth_tracker_;
+    torch::Tensor found_inf_;
+    torch::Tensor pri_unscale_factor_;
+    torch::Tensor sec_weight_factor_;
 
     // Pre-allocated gradient buffers so graph capture and reduction operate on fixed tensor addresses.
     std::vector<torch::Tensor> grads_;
     std::vector<torch::Tensor> sec_grads_;
     std::vector<torch::Tensor> stage_grads_;
+    torch::Tensor flat_pri_grads_;
     torch::Tensor flat_sec_grads_;
     torch::Tensor flat_stage_grads_;
     torch::Tensor flat_pri_params_;
@@ -176,6 +186,7 @@ private:
 
     void forward_backward_on(
         ActorCritic& model, std::vector<torch::Tensor>& params, torch::Device dev,
+        const torch::Tensor& loss_scale,
         const torch::Tensor& mb_obs, const torch::Tensor& mb_actions, const torch::Tensor& mb_masks,
         const torch::Tensor& mb_old_log_probs, const torch::Tensor& mb_advantages, const torch::Tensor& mb_returns,
         torch::Tensor& out_policy_loss, torch::Tensor& out_approx_kl, torch::Tensor& out_clip_fraction,
