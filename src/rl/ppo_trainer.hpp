@@ -99,6 +99,14 @@ private:
     torch::Tensor static_mb_advantages_;
     torch::Tensor static_mb_returns_;
 
+    // Staging inputs on the buffer's device when RolloutBuffer is offloaded to a second GPU.
+    torch::Tensor stage_mb_obs_;
+    torch::Tensor stage_mb_actions_;
+    torch::Tensor stage_mb_action_masks_;
+    torch::Tensor stage_mb_old_log_probs_;
+    torch::Tensor stage_mb_advantages_;
+    torch::Tensor stage_mb_returns_;
+
     // Graph outputs.
     torch::Tensor static_policy_loss_;
     torch::Tensor static_approx_kl_;

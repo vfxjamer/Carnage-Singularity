@@ -10,8 +10,48 @@
 
 namespace buta_ppo::rl {
 
+class NormLinearSiLUImpl : public torch::nn::Module {
+public:
+    torch::nn::Linear linear{nullptr};
+    torch::nn::LayerNorm norm{nullptr};
+    NormLinearSiLUImpl(int64_t in_features, int64_t out_features);
+    [[nodiscard]] torch::Tensor forward(torch::Tensor x);
+};
+TORCH_MODULE(NormLinearSiLU);
+
+class PreLNSwiGLUBlockImpl : public torch::nn::Module {
+public:
+    torch::nn::LayerNorm norm{nullptr};
+    torch::nn::Linear w1{nullptr};
+    torch::nn::Linear w2{nullptr};
+    torch::nn::Linear w3{nullptr};
+    PreLNSwiGLUBlockImpl(int64_t dim, int64_t hidden_dim, double out_scale = 1.0);
+    [[nodiscard]] torch::Tensor forward(torch::Tensor x);
+};
+TORCH_MODULE(PreLNSwiGLUBlock);
+
+class CrossAttnBlockImpl : public torch::nn::Module {
+public:
+    int64_t num_heads_ = 4;
+    int64_t d_model_ = 128;
+    int64_t head_dim_ = 32;
+    float scale_ = 0.0f;
+
+    torch::nn::LayerNorm q_norm{nullptr};
+    torch::nn::LayerNorm kv_norm{nullptr};
+    torch::nn::Linear q_proj{nullptr};
+    torch::nn::Linear k_proj{nullptr};
+    torch::nn::Linear v_proj{nullptr};
+    torch::nn::Linear out_proj{nullptr};
+    PreLNSwiGLUBlock ffn{nullptr};
+
+    CrossAttnBlockImpl(int64_t q_in_dim, int64_t d_model, int64_t num_heads, int64_t ffn_hidden);
+    [[nodiscard]] torch::Tensor forward(torch::Tensor q_in, torch::Tensor kv_tokens, const torch::Tensor& valid_mask = {});
+};
+TORCH_MODULE(CrossAttnBlock);
+
 /**
- * @brief Config params to define the MLP layout.
+ * @brief Config params to define the MLP / TCERN layout.
  * 
  * NOTE: User MUST fill out the layers. `obs_size` and `action_size` are filled in by the runner.
  */
@@ -24,8 +64,13 @@ struct ActorCriticConfig {
     std::vector<int64_t> actor_layers;
     std::vector<int64_t> critic_layers;
 
-    // A LayerNorm between each hidden layer and its ReLU. Stored in the model file, which the bot builds from.
+    // A LayerNorm between each hidden layer and its activation. Stored in the model file, which the bot builds from.
     bool use_layer_norm = true;
+
+    // Enables TCERN (Ego + BallTraj Cross-Attention + Car Cross-Attention + Pre-LN SwiGLU ResNet).
+    // When true and obs_size matches DefaultObs, shared_layers/actor_layers/critic_layers can remain empty
+    // or specify {shared_dim, actor_dim, critic_dim} widths; defaults to {512, 512, 768}.
+    bool use_tcern = false;
 
     bool operator==(const ActorCriticConfig&) const = default;
 };
@@ -71,12 +116,36 @@ struct ParamInfo {
  */
 class ActorCriticImpl : public torch::nn::Module {
 private:
-    // Shared initial layers.
+    // Shared initial layers (stock MLP mode).
     torch::nn::Sequential shared_mlp_{nullptr};
 
-    // Separate branching or initial layers.
+    // Separate branching or initial layers (stock MLP mode).
     torch::nn::Sequential actor_mlp_{nullptr};
     torch::nn::Sequential critic_mlp_{nullptr};
+
+    // TCERN modules (used when config.use_tcern == true).
+    bool is_tcern_ = false;
+    int64_t tcern_num_teammates_ = 0;
+    int64_t tcern_num_opponents_ = 0;
+
+    NormLinearSiLU shared_ego_stem_{nullptr};
+    NormLinearSiLU shared_pad_stem_{nullptr};
+    NormLinearSiLU shared_ball_proj_{nullptr};
+    torch::Tensor shared_ball_horizon_emb_;
+    CrossAttnBlock shared_ball_attn_{nullptr};
+    NormLinearSiLU shared_car_proj_{nullptr};
+    torch::Tensor shared_teammate_role_;
+    torch::Tensor shared_opponent_role_;
+    CrossAttnBlock shared_car_attn_{nullptr};
+    NormLinearSiLU shared_fuse_proj_{nullptr};
+    torch::nn::ModuleList shared_res_blocks_{nullptr};
+
+    torch::nn::ModuleList actor_res_blocks_{nullptr};
+    torch::nn::LayerNorm actor_final_norm_{nullptr};
+
+    NormLinearSiLU critic_in_proj_{nullptr};
+    torch::nn::ModuleList critic_res_blocks_{nullptr};
+    torch::nn::LayerNorm critic_final_norm_{nullptr};
 
     // Final output layers.
     torch::nn::Linear actor_head_{nullptr};
@@ -87,6 +156,9 @@ private:
 
     // Helper method to build the libtorch neural network layers and connect them.
     torch::nn::Sequential build_block(int64_t in_size, const std::vector<int64_t>& sizes, bool use_ln);
+    [[nodiscard]] torch::Tensor forward_tcern_shared(torch::Tensor obs);
+    [[nodiscard]] torch::Tensor forward_tcern_actor(torch::Tensor shared_features);
+    [[nodiscard]] torch::Tensor forward_tcern_critic(torch::Tensor shared_features);
 
 public:
     explicit ActorCriticImpl(const ActorCriticConfig& config);

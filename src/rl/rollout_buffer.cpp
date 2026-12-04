@@ -1,12 +1,15 @@
 // buta-ppo/src/rl/rollout_buffer.cpp
 #include "rollout_buffer.hpp"
+#include <c10/cuda/CUDAGuard.h>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 
 namespace buta_ppo::rl {
 
 RolloutBuffer::RolloutBuffer(size_t buffer_size, size_t num_agents, size_t obs_size, size_t action_space_size, torch::Device device) 
     : buffer_size_(buffer_size), num_agents_(num_agents), obs_size_(obs_size), action_space_size_(action_space_size), device_(device) {
+    c10::cuda::OptionalCUDAGuard dev_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
     
     // Allocate all tensors on the GPU.
 
@@ -78,14 +81,19 @@ void RolloutBuffer::compute_returns_and_advantages(
     float gamma,
     float gae_lambda
 ) {
+    c10::cuda::OptionalCUDAGuard dev_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
+    const torch::Tensor last_vals_on_dev = last_values.device() == device_ ? last_values : last_values.to(device_);
+
     // Transfer to CPU for GAE.
     cpu_rewards_.copy_(rewards_, true);
     cpu_values_.copy_(values_, true);
     cpu_dones_.copy_(dones_, true);
-    cpu_last_val_.copy_(last_values, true);
+    cpu_last_val_.copy_(last_vals_on_dev, true);
 
     // Ensure all copies are done before accessing pointers.
-    torch::cuda::synchronize();
+    if (device_.is_cuda()) {
+        torch::cuda::synchronize();
+    }
     
     const float* r_ptr = cpu_rewards_.data_ptr<float>();
     const float* v_ptr = cpu_values_.data_ptr<float>();

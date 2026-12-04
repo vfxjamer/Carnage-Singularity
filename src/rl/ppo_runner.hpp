@@ -173,6 +173,9 @@ struct RunnerConfig {
     std::vector<int> main_thread_cpus = {}; // The thread running inference and the step bookkeeping.
     std::vector<int> worker_cpus = {};      // The env worker threads, which share these CPUs.
 
+    // Offloads RolloutBuffer and PFSP opponent slots to cuda:1 when 2+ CUDA GPUs are available.
+    bool use_dual_gpu = true;
+
     size_t max_players_per_team = 3;
     int ticks_per_step = 8;
 
@@ -294,6 +297,7 @@ class PPORunner {
 private:
     RunnerConfig config_;
     torch::Device device_;
+    torch::Device offload_device_;
     env::EpisodeLimits episode_limits_; // The config's episode limits in physics ticks.
 
     std::unique_ptr<env::VecEnv> vec_env_;
@@ -372,14 +376,26 @@ private:
         };
         std::vector<OpponentRows> opponents; // One per opponent slot.
 
-        // Inference graph and its outputs.
+        // Inference graph and its outputs (learner on `device_`).
         at::cuda::CUDAGraph graph;
         bool captured = false;
         torch::Tensor actions_gpu;
         torch::Tensor log_probs_gpu;
         torch::Tensor values_gpu;
 
-        // Insert graph: uploads a step's results and writes the step into the buffer. The step it writes lives on the
+        // PFSP opponent inference graph (runs on `offload_device_` concurrently with `graph`).
+        at::cuda::CUDAGraph opp_graph;
+        bool opp_captured = false;
+        bool has_opponents = false;
+
+        // Optional staging tensors on `offload_device_` when RolloutBuffer is on a second GPU.
+        torch::Tensor buf_obs_gpu;
+        torch::Tensor buf_actions_gpu;
+        torch::Tensor buf_masks_gpu;
+        torch::Tensor buf_log_probs_gpu;
+        torch::Tensor buf_values_gpu;
+
+        // Insert graph: uploads a step's results and writes the step into the buffer on `offload_device_`.
         // device, and the graph advances it, so one capture serves every step. `buffer_step` is the host's count of
         // the same steps, checked against the device's at the end of each rollout.
         at::cuda::CUDAGraph insert_graph;
@@ -537,6 +553,7 @@ private:
      * @return The sampled actions, their log probs, and the state values.
      */
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> inference_graph_logic(RolloutGroup& group);
+    void opponent_inference_graph_logic(RolloutGroup& group);
 
     /**
      * @brief Samples actions for a group's current obs by replaying its inference graph, capturing it on first use.

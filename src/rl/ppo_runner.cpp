@@ -137,15 +137,23 @@ size_t RunnerConfig::total_envs() const {
 PPORunner::PPORunner(const RunnerConfig& config) : PPORunner(config, false) {}
 
 PPORunner::PPORunner(const RunnerConfig& config, bool benchmark_child)
-    : config_(config), device_(torch::cuda::is_available() ? torch::kCUDA : torch::kCPU), benchmark_child_(benchmark_child) {
+    : config_(config), device_(torch::cuda::is_available() ? torch::kCUDA : torch::kCPU),
+      offload_device_(device_), benchmark_child_(benchmark_child) {
     // Training runs at full speed even while another window is in front, and the main thread isn't held up by the
     // workers it wakes.
     platform::reduce_power_throttling();
     platform::disable_priority_boost();
 
     if (torch::cuda::is_available()) {
+        if (config_.use_dual_gpu && torch::cuda::device_count() >= 2 && !benchmark_child_ && !config_.render) {
+            offload_device_ = torch::Device(torch::kCUDA, 1);
+        }
         if (!benchmark_child_) {
-            std::cout << "CUDA detected. Running on GPU.\n";
+            std::cout << "CUDA detected. Running learner on " << device_;
+            if (offload_device_ != device_) {
+                std::cout << ", offloading RolloutBuffer & PFSP opponents to " << offload_device_;
+            }
+            std::cout << ".\n";
         }
         at::globalContext().setUserEnabledCuDNN(true);
         at::globalContext().setBenchmarkCuDNN(true);
@@ -413,15 +421,18 @@ void PPORunner::setup_dimensions_and_buffers() {
 
     trainer_ = std::make_unique<PPOTrainer>(config_.ppo_cfg, actor_critic_, device_, !benchmark_child_);
 
-    // Opponent slots only run inference, so their weights never need gradients.
-    for (size_t slot = 0; slot < vec_env_->get_num_opponent_slots(); slot++) {
-        ActorCritic opponent(config_.ac_cfg);
-        opponent->to(device_);
-        for (auto& param : opponent->parameters()) {
-            param.requires_grad_(false);
+    // Opponent slots only run inference, so their weights never need gradients (placed on offload_device_).
+    {
+        c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
+        for (size_t slot = 0; slot < vec_env_->get_num_opponent_slots(); slot++) {
+            ActorCritic opponent(config_.ac_cfg);
+            opponent->to(offload_device_);
+            for (auto& param : opponent->parameters()) {
+                param.requires_grad_(false);
+            }
+            opponent_slots_.push_back(opponent);
+            opponent_streams_.push_back(at::cuda::getStreamFromPool());
         }
-        opponent_slots_.push_back(opponent);
-        opponent_streams_.push_back(at::cuda::getStreamFromPool());
     }
     if (!opponent_slots_.empty()) {
         opponent_pool_ = std::make_unique<OpponentPool>(config_.pfsp_cfg, model_config());
@@ -433,29 +444,28 @@ void PPORunner::setup_dimensions_and_buffers() {
                                                config_.num_threads, config_.worker_cpus, device_);
     }
 
-    
     buffer_ = std::make_unique<RolloutBuffer>(
-        buffer_size_, learner_agents_, obs_size_, action_space_size, device_
+        buffer_size_, learner_agents_, obs_size_, action_space_size, offload_device_
     );
 
     // Actions cover every row, since VecEnv reads each agent's action from its row.
-    // The step tensors only hold learner rows.
     const int64_t t_agents = static_cast<int64_t>(total_agents_);
     const int64_t l_agents = static_cast<int64_t>(learner_agents_);
     const auto cpu_int_opts = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true);
     actions_cpu_ = torch::empty({t_agents}, cpu_int_opts);
 
     const auto float_opts = torch::TensorOptions().dtype(torch::kFloat32).device(device_);
+    const auto offload_float_opts = torch::TensorOptions().dtype(torch::kFloat32).device(offload_device_);
     step_obs_gpu_ = torch::empty({l_agents, static_cast<int64_t>(obs_size_)}, float_opts);
     step_masks_gpu_ = torch::empty({l_agents, static_cast<int64_t>(action_space_size)}, float_opts);
-    step_rewards_gpu_ = torch::empty({l_agents}, float_opts);
-    step_term_gpu_ = torch::empty({l_agents}, float_opts);
-    step_trunc_gpu_ = torch::empty({l_agents}, float_opts);
-    step_dones_gpu_ = torch::empty({l_agents}, float_opts);
+    step_rewards_gpu_ = torch::empty({l_agents}, offload_float_opts);
+    step_term_gpu_ = torch::empty({l_agents}, offload_float_opts);
+    step_trunc_gpu_ = torch::empty({l_agents}, offload_float_opts);
+    step_dones_gpu_ = torch::empty({l_agents}, offload_float_opts);
 
     const int64_t o_agents = t_agents - l_agents;
-    opp_obs_gpu_ = torch::empty({o_agents, static_cast<int64_t>(obs_size_)}, float_opts);
-    opp_masks_gpu_ = torch::empty({o_agents, static_cast<int64_t>(action_space_size)}, float_opts);
+    opp_obs_gpu_ = torch::empty({o_agents, static_cast<int64_t>(obs_size_)}, offload_float_opts);
+    opp_masks_gpu_ = torch::empty({o_agents, static_cast<int64_t>(action_space_size)}, offload_float_opts);
 }
 
 void PPORunner::setup_rollout_groups(const torch::Tensor& obs, const torch::Tensor& masks) {
@@ -476,11 +486,12 @@ void PPORunner::setup_rollout_groups(const torch::Tensor& obs, const torch::Tens
         group->term_gpu = step_term_gpu_.narrow(0, begin, count);
         group->trunc_gpu = step_trunc_gpu_.narrow(0, begin, count);
         group->dones_gpu = step_dones_gpu_.narrow(0, begin, count);
-        group->buffer_step_gpu = torch::zeros({1}, torch::TensorOptions().dtype(torch::kInt64).device(device_));
+        group->buffer_step_gpu = torch::zeros({1}, torch::TensorOptions().dtype(torch::kInt64).device(offload_device_));
 
         for (const env::RowRange& rows : env_group.opponent_slots) {
             const auto opp_begin = static_cast<int64_t>(rows.begin);
             const auto opp_count = static_cast<int64_t>(rows.count);
+            if (opp_count > 0) group->has_opponents = true;
             const int64_t staging_begin = opp_begin - static_cast<int64_t>(learner_agents_);
             group->opponents.push_back({
                 obs.narrow(0, opp_begin, opp_count),
@@ -496,6 +507,7 @@ void PPORunner::setup_rollout_groups(const torch::Tensor& obs, const torch::Tens
 }
 
 void PPORunner::load_opponent_slot(size_t slot, const std::vector<torch::Tensor>& params) {
+    c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
     const std::vector<torch::Tensor> slot_params = opponent_slots_.at(slot)->parameters();
     TORCH_CHECK(slot_params.size() == params.size(), "Opponent weights don't match the network config.");
 
@@ -503,17 +515,15 @@ void PPORunner::load_opponent_slot(size_t slot, const std::vector<torch::Tensor>
     for (size_t i = 0; i < params.size(); i++) {
         if (!params[i].defined()) continue;
         TORCH_CHECK(slot_params[i].sizes() == params[i].sizes(), "Opponent weights don't match the network config.");
-        slot_params[i].copy_(params[i], true);
+        if (params[i].device() == offload_device_) {
+            slot_params[i].copy_(params[i], true);
+        } else {
+            slot_params[i].copy_(params[i].to(offload_device_), false);
+        }
     }
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> PPORunner::inference_graph_logic(RolloutGroup& group) {
-    // The opponent slots fork off here. An opponent forward is a chain of small kernels that leaves the GPU mostly
-    // idle, so running each slot on its own stream overlaps it with the learner's forward instead of queuing after it.
-    const at::cuda::CUDAStream main_stream = at::cuda::getCurrentCUDAStream();
-    at::cuda::CUDAEvent fork;
-    fork.record(main_stream);
-
     group.obs_gpu.copy_(group.obs_src, true);
     group.masks_gpu.copy_(group.masks_src, true);
 
@@ -521,6 +531,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> PPORunner::inference_gra
 
     // Non-blocking, since synchronizing isn't allowed during capture. `infer_group` syncs after replay.
     group.actions_cpu.copy_(actions.to(torch::kInt32), true);
+
+    return { actions, log_probs, values.squeeze(-1) };
+}
+
+void PPORunner::opponent_inference_graph_logic(RolloutGroup& group) {
+    const at::cuda::CUDAStream opp_main_stream = at::cuda::getCurrentCUDAStream();
+    at::cuda::CUDAEvent fork;
+    fork.record(opp_main_stream);
 
     for (size_t slot = 0; slot < group.opponents.size(); slot++) {
         RolloutGroup::OpponentRows& opp = group.opponents[slot];
@@ -536,19 +554,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> PPORunner::inference_gra
             opp.actions_cpu.copy_(opp_actions.to(torch::kInt32), true);
         }
 
-        // Join back. The learner's work is already queued ahead of this wait, so it doesn't wait on the slot.
-        // A capture must rejoin every stream it forked before it ends.
         at::cuda::CUDAEvent join;
         join.record(slot_stream);
-        join.block(main_stream);
+        join.block(opp_main_stream);
     }
-
-    return { actions, log_probs, values.squeeze(-1) };
 }
 
 void PPORunner::infer_group(RolloutGroup& group, const torch::Tensor& obs, const torch::Tensor& masks) {
     if (!group.captured) {
-        // Graph capture has to happen on a private stream, after any work already queued on the current stream.
+        c10::cuda::OptionalCUDAGuard dev_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
         at::cuda::CUDAStream capture_stream = at::cuda::getStreamFromPool();
         {
             at::cuda::CUDAEvent ready;
@@ -557,14 +571,11 @@ void PPORunner::infer_group(RolloutGroup& group, const torch::Tensor& obs, const
         }
         {
             at::cuda::CUDAStreamGuard stream_guard(capture_stream);
-
-            // Warmup runs lazy initialization (e.g. cuBLAS workspaces) outside of capture. It only consumes RNG.
             for (int i = 0; i < 3; i++) {
                 (void)inference_graph_logic(group);
             }
             capture_stream.synchronize();
 
-            // The capture can't use memory cached outside its own pool, so free it.
             c10::cuda::CUDACachingAllocator::emptyCache();
             group.graph.capture_begin();
             std::tie(group.actions_gpu, group.log_probs_gpu, group.values_gpu) = inference_graph_logic(group);
@@ -573,12 +584,49 @@ void PPORunner::infer_group(RolloutGroup& group, const torch::Tensor& obs, const
         group.captured = true;
     }
 
+    if (group.has_opponents && !group.opp_captured) {
+        c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
+        at::cuda::CUDAStream opp_capture_stream = at::cuda::getStreamFromPool();
+        {
+            at::cuda::CUDAEvent ready;
+            ready.record(at::cuda::getCurrentCUDAStream());
+            ready.block(opp_capture_stream);
+        }
+        {
+            at::cuda::CUDAStreamGuard stream_guard(opp_capture_stream);
+            for (int i = 0; i < 3; i++) {
+                opponent_inference_graph_logic(group);
+            }
+            opp_capture_stream.synchronize();
+
+            c10::cuda::CUDACachingAllocator::emptyCache();
+            group.opp_graph.capture_begin();
+            opponent_inference_graph_logic(group);
+            group.opp_graph.capture_end();
+        }
+        group.opp_captured = true;
+    }
+
     // The graph baked in the source rows' addresses.
     TORCH_CHECK(obs.data_ptr() == group.obs_src.data_ptr() && masks.data_ptr() == group.masks_src.data_ptr(),
                 "Rollout inference graph inputs must be the group's rows of VecEnv's persistent obs and mask buffers.");
 
-    group.graph.replay();
-    at::cuda::getCurrentCUDAStream().synchronize();
+    {
+        c10::cuda::OptionalCUDAGuard dev_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
+        group.graph.replay();
+    }
+    if (group.has_opponents) {
+        c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
+        group.opp_graph.replay();
+    }
+    {
+        c10::cuda::OptionalCUDAGuard dev_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
+        at::cuda::getCurrentCUDAStream().synchronize();
+    }
+    if (group.has_opponents) {
+        c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
+        at::cuda::getCurrentCUDAStream().synchronize();
+    }
 }
 
 void PPORunner::insert_graph_logic(RolloutGroup& group) {
@@ -587,10 +635,15 @@ void PPORunner::insert_graph_logic(RolloutGroup& group) {
     group.trunc_gpu.copy_(group.trunc_src, true);
     torch::max_out(group.dones_gpu, group.term_gpu, group.trunc_gpu);
 
+    const bool offloaded = (offload_device_ != device_);
     buffer_->insert(
         group.buffer_step_gpu, group.learner_begin,
-        group.obs_gpu, group.actions_gpu, group.masks_gpu,
-        group.rewards_gpu, group.dones_gpu, group.log_probs_gpu, group.values_gpu
+        offloaded ? group.buf_obs_gpu : group.obs_gpu,
+        offloaded ? group.buf_actions_gpu : group.actions_gpu,
+        offloaded ? group.buf_masks_gpu : group.masks_gpu,
+        group.rewards_gpu, group.dones_gpu,
+        offloaded ? group.buf_log_probs_gpu : group.log_probs_gpu,
+        offloaded ? group.buf_values_gpu : group.values_gpu
     );
     group.buffer_step_gpu.add_(1);
 }
@@ -614,15 +667,29 @@ void PPORunner::finish_group_step(RolloutGroup& group, size_t step, const env::B
         deferred_obs_.insert(deferred_obs_.end(), row, row + obs_size);
     }
 
+    c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
+    if (offload_device_ != device_) {
+        if (!group.buf_obs_gpu.defined()) {
+            group.buf_obs_gpu = torch::empty_like(group.obs_gpu, offload_device_);
+            group.buf_actions_gpu = torch::empty_like(group.actions_gpu, offload_device_);
+            group.buf_masks_gpu = torch::empty_like(group.masks_gpu, offload_device_);
+            group.buf_log_probs_gpu = torch::empty_like(group.log_probs_gpu, offload_device_);
+            group.buf_values_gpu = torch::empty_like(group.values_gpu, offload_device_);
+        }
+        group.buf_obs_gpu.copy_(group.obs_gpu, true);
+        group.buf_actions_gpu.copy_(group.actions_gpu, true);
+        group.buf_masks_gpu.copy_(group.masks_gpu, true);
+        group.buf_log_probs_gpu.copy_(group.log_probs_gpu, true);
+        group.buf_values_gpu.copy_(group.values_gpu, true);
+    }
+
     if (!group.insert_captured) {
         group.rewards_src = step_res.rewards;
         group.term_src = step_res.terminated;
         group.trunc_src = step_res.truncated;
 
-        // This first step runs eagerly, which also warms up the ops before the capture.
         insert_graph_logic(group);
 
-        // Capture on a private stream, after the eager step. Capturing doesn't run the work again.
         at::cuda::CUDAStream capture_stream = at::cuda::getStreamFromPool();
         {
             at::cuda::CUDAEvent ready;
@@ -631,7 +698,6 @@ void PPORunner::finish_group_step(RolloutGroup& group, size_t step, const env::B
         }
         {
             at::cuda::CUDAStreamGuard stream_guard(capture_stream);
-            // The capture can't use memory cached outside its own pool, so free it.
             c10::cuda::CUDACachingAllocator::emptyCache();
             group.insert_graph.capture_begin();
             insert_graph_logic(group);
@@ -639,7 +705,6 @@ void PPORunner::finish_group_step(RolloutGroup& group, size_t step, const env::B
         }
         group.insert_captured = true;
     } else {
-        // The graph baked in the result rows' addresses.
         TORCH_CHECK(step_res.rewards.data_ptr() == group.rewards_src.data_ptr()
                     && step_res.terminated.data_ptr() == group.term_src.data_ptr()
                     && step_res.truncated.data_ptr() == group.trunc_src.data_ptr(),
@@ -668,9 +733,12 @@ double PPORunner::collect_rollout() {
         return res;
     };
 
-    for (const auto& group : rollout_groups_) {
-        group->buffer_step = 0;
-        group->buffer_step_gpu.zero_();
+    {
+        c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
+        for (const auto& group : rollout_groups_) {
+            group->buffer_step = 0;
+            group->buffer_step_gpu.zero_();
+        }
     }
 
     infer_group(group_a, group_a.obs_src, group_a.masks_src);
@@ -691,29 +759,33 @@ double PPORunner::collect_rollout() {
         if (has_next) infer_group(group_b, res_b.observations, res_b.action_masks);
     }
 
-    // Every group must have written every step exactly once, on the device too. A step the graphs skipped would
-    // otherwise leave the last rollout's data in its place without an error.
-    for (const auto& group : rollout_groups_) {
-        const int64_t device_steps = group->buffer_step_gpu.item<int64_t>();
-        if (group->buffer_step != num_steps || device_steps != static_cast<int64_t>(num_steps)) {
-            throw std::logic_error("The rollout buffer got " + std::to_string(device_steps) + " steps on the GPU and "
-                                   + std::to_string(group->buffer_step) + " on the CPU from an env group, but needs "
-                                   + std::to_string(num_steps) + ".");
+    {
+        c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
+        for (const auto& group : rollout_groups_) {
+            const int64_t device_steps = group->buffer_step_gpu.item<int64_t>();
+            if (group->buffer_step != num_steps || device_steps != static_cast<int64_t>(num_steps)) {
+                throw std::logic_error("The rollout buffer got " + std::to_string(device_steps) + " steps on the GPU and "
+                                       + std::to_string(group->buffer_step) + " on the CPU from an env group, but needs "
+                                       + std::to_string(num_steps) + ".");
+            }
         }
     }
 
-    // Deferred truncations forward pass for values.
+    // Deferred truncations forward pass for values (critic runs on `device_`, buffer accumulates on `offload_device_`).
     const int64_t n = static_cast<int64_t>(deferred_idx_.size());
     if (n > 0) {
-        torch::Tensor deferred_idx_gpu = torch::from_blob(deferred_idx_.data(), n, torch::kInt64).to(device_);
-        torch::Tensor deferred_obs_gpu = torch::from_blob(deferred_obs_.data(), {n, static_cast<int64_t>(obs_size_)}, torch::kFloat32).to(device_);
         torch::Tensor truncated_values;
         {
+            c10::cuda::OptionalCUDAGuard dev_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
+            torch::Tensor deferred_obs_gpu = torch::from_blob(deferred_obs_.data(), {n, static_cast<int64_t>(obs_size_)}, torch::kFloat32).to(device_);
             torch::NoGradGuard no_grad;
             truncated_values = actor_critic_->forward_critic(deferred_obs_gpu).squeeze(-1);
         }
-        
-        buffer_->rewards_.view({-1}).index_add_(0, deferred_idx_gpu, truncated_values * config_.ppo_cfg.gae_gamma);
+
+        c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
+        torch::Tensor deferred_idx_gpu = torch::from_blob(deferred_idx_.data(), n, torch::kInt64).to(offload_device_);
+        torch::Tensor values_on_buf = truncated_values.device() == offload_device_ ? truncated_values : truncated_values.to(offload_device_);
+        buffer_->rewards_.view({-1}).index_add_(0, deferred_idx_gpu, values_on_buf * config_.ppo_cfg.gae_gamma);
     }
     deferred_idx_.clear();
     deferred_obs_.clear();
@@ -813,10 +885,11 @@ void PPORunner::check_rollout_bottleneck(double physics_wait) {
 }
 
 void PPORunner::compute_advantages() {
-    // The full obs buffer holds every group's latest obs, and its first rows are the learners'.
-    step_obs_gpu_.copy_(batched_obs_.narrow(0, 0, static_cast<int64_t>(learner_agents_)), true);
     torch::Tensor next_values;
     {
+        c10::cuda::OptionalCUDAGuard dev_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
+        // The full obs buffer holds every group's latest obs, and its first rows are the learners'.
+        step_obs_gpu_.copy_(batched_obs_.narrow(0, 0, static_cast<int64_t>(learner_agents_)), true);
         torch::NoGradGuard no_grad;
         next_values = actor_critic_->forward_critic(step_obs_gpu_).squeeze(-1);
     }

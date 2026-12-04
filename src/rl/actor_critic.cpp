@@ -14,7 +14,15 @@ namespace {
 // The sub-archive of a model file that holds its `ModelConfig`, next to the network's weights.
 constexpr const char* CONFIG_KEY = "buta_config";
 // Raised when the stored fields change, so an older build refuses a config it can't read instead of misreading it.
-constexpr int64_t CONFIG_FORMAT_VERSION = 1;
+constexpr int64_t CONFIG_FORMAT_VERSION = 2;
+
+constexpr int64_t TCERN_BALL_DIM = 15;
+constexpr int64_t TCERN_BALL_STEPS = 7; // Current ball + 6 predictions.
+constexpr int64_t TCERN_BALL_TOTAL_DIM = TCERN_BALL_DIM * TCERN_BALL_STEPS; // 105
+constexpr int64_t TCERN_PADS_DIM = 34;
+constexpr int64_t TCERN_EGO_DIM = 25;
+constexpr int64_t TCERN_CAR_DIM = 31;
+constexpr int64_t TCERN_FIXED_DIM = TCERN_BALL_TOTAL_DIM + TCERN_PADS_DIM + TCERN_EGO_DIM; // 164
 
 // Applies negative penalty to invalid actions to make their softmax probs near zero.
 // NOTE: action_masks is of float type during rollout so the cast is necessary.
@@ -65,22 +73,44 @@ struct AutocastOffGuard {
  * @param x The tensor to pass through the block.
  * @return The result of the pass, what this block outputs.
  */
-torch::Tensor run_block(torch::nn::Sequential& seq, torch::Tensor x) {
+torch::Tensor run_linear_bf16_safe(torch::nn::Linear& linear, const torch::Tensor& x) {
     const bool autocast_enabled = at::autocast::is_autocast_enabled(torch::kCUDA);
+    if (autocast_enabled && x.is_cuda() && linear->weight.size(1) % 2 != 0) {
+        const int64_t pad = 8 - linear->weight.size(1) % 8;
+        return torch::nn::functional::linear(
+            torch::constant_pad_nd(x.to(torch::kBFloat16), {0, pad}),
+            torch::constant_pad_nd(linear->weight, {0, pad}),
+            linear->bias
+        );
+    }
+    return linear->forward(x);
+}
+
+torch::Tensor run_layernorm_bf16_safe(torch::nn::LayerNorm& ln, const torch::Tensor& x) {
+    const bool autocast_enabled = at::autocast::is_autocast_enabled(torch::kCUDA);
+    if (autocast_enabled && x.scalar_type() == torch::kBFloat16) {
+        AutocastOffGuard temp_disable_autocast_guard;
+        return torch::layer_norm(
+            x,
+            ln->options.normalized_shape(),
+            ln->weight.to(torch::kBFloat16),
+            ln->bias.to(torch::kBFloat16),
+            ln->options.eps()
+        );
+    }
+    return ln->forward(x);
+}
+
+torch::Tensor run_block(torch::nn::Sequential& seq, torch::Tensor x) {
     for (auto& layer : *seq) {
         auto ln = std::dynamic_pointer_cast<torch::nn::LayerNormImpl>(layer.ptr());
         auto linear = std::dynamic_pointer_cast<torch::nn::LinearImpl>(layer.ptr());
-        if (linear && autocast_enabled && x.is_cuda() && linear->weight.size(1) % 2 != 0) {
-            const int64_t pad = 8 - linear->weight.size(1) % 8;
-            x = torch::nn::functional::linear(torch::constant_pad_nd(x.to(torch::kBFloat16), {0, pad}),
-                                              torch::constant_pad_nd(linear->weight, {0, pad}), linear->bias);
-        } else if (ln && autocast_enabled && x.scalar_type() == torch::kBFloat16) {
-            AutocastOffGuard temp_disable_autocast_guard;
-            x = torch::layer_norm(x, 
-                                  ln->options.normalized_shape(), 
-                                  ln->weight.to(torch::kBFloat16), 
-                                  ln->bias.to(torch::kBFloat16), 
-                                  ln->options.eps());
+        if (linear) {
+            torch::nn::Linear linear_mod(linear);
+            x = run_linear_bf16_safe(linear_mod, x);
+        } else if (ln) {
+            torch::nn::LayerNorm ln_mod(ln);
+            x = run_layernorm_bf16_safe(ln_mod, x);
         } else {
             x = layer.forward(x);
         }
@@ -142,6 +172,80 @@ void match_archive(torch::nn::Module& module, torch::serialize::InputArchive& ar
 
 } // namespace
 
+NormLinearSiLUImpl::NormLinearSiLUImpl(int64_t in_features, int64_t out_features) {
+    linear = register_module("linear", torch::nn::Linear(in_features, out_features));
+    torch::nn::init::orthogonal_(linear->weight, std::sqrt(2.0));
+    torch::nn::init::constant_(linear->bias, 0.0);
+    norm = register_module("norm", torch::nn::LayerNorm(torch::nn::LayerNormOptions({out_features})));
+}
+
+torch::Tensor NormLinearSiLUImpl::forward(torch::Tensor x) {
+    return torch::silu(run_layernorm_bf16_safe(norm, run_linear_bf16_safe(linear, x)));
+}
+
+PreLNSwiGLUBlockImpl::PreLNSwiGLUBlockImpl(int64_t dim, int64_t hidden_dim, double out_scale) {
+    norm = register_module("norm", torch::nn::LayerNorm(torch::nn::LayerNormOptions({dim})));
+    w1 = register_module("w1", torch::nn::Linear(torch::nn::LinearOptions(dim, hidden_dim).bias(false)));
+    w2 = register_module("w2", torch::nn::Linear(torch::nn::LinearOptions(dim, hidden_dim).bias(false)));
+    w3 = register_module("w3", torch::nn::Linear(torch::nn::LinearOptions(hidden_dim, dim).bias(false)));
+
+    torch::nn::init::orthogonal_(w1->weight, std::sqrt(2.0));
+    torch::nn::init::orthogonal_(w2->weight, 1.0);
+    torch::nn::init::orthogonal_(w3->weight, out_scale);
+}
+
+torch::Tensor PreLNSwiGLUBlockImpl::forward(torch::Tensor x) {
+    const torch::Tensor h = run_layernorm_bf16_safe(norm, x);
+    return x + w3->forward(torch::silu(w1->forward(h)) * w2->forward(h));
+}
+
+CrossAttnBlockImpl::CrossAttnBlockImpl(int64_t q_in_dim, int64_t d_model, int64_t num_heads, int64_t ffn_hidden)
+    : num_heads_(num_heads), d_model_(d_model), head_dim_(d_model / num_heads),
+      scale_(1.0f / std::sqrt(static_cast<float>(d_model / num_heads))) {
+    TORCH_CHECK(d_model % num_heads == 0, "CrossAttnBlock requires d_model divisible by num_heads.");
+    q_norm = register_module("q_norm", torch::nn::LayerNorm(torch::nn::LayerNormOptions({q_in_dim})));
+    kv_norm = register_module("kv_norm", torch::nn::LayerNorm(torch::nn::LayerNormOptions({d_model})));
+    q_proj = register_module("q_proj", torch::nn::Linear(torch::nn::LinearOptions(q_in_dim, d_model).bias(false)));
+    k_proj = register_module("k_proj", torch::nn::Linear(torch::nn::LinearOptions(d_model, d_model).bias(false)));
+    v_proj = register_module("v_proj", torch::nn::Linear(torch::nn::LinearOptions(d_model, d_model).bias(false)));
+    out_proj = register_module("out_proj", torch::nn::Linear(torch::nn::LinearOptions(d_model, d_model).bias(false)));
+    ffn = register_module("ffn", PreLNSwiGLUBlock(d_model, ffn_hidden, 1.0 / std::sqrt(2.0)));
+
+    torch::nn::init::orthogonal_(q_proj->weight, 1.0);
+    torch::nn::init::orthogonal_(k_proj->weight, 1.0);
+    torch::nn::init::orthogonal_(v_proj->weight, 1.0);
+    torch::nn::init::orthogonal_(out_proj->weight, 1.0);
+}
+
+torch::Tensor CrossAttnBlockImpl::forward(torch::Tensor q_in, torch::Tensor kv_tokens, const torch::Tensor& valid_mask) {
+    const int64_t batch = q_in.size(0);
+    const int64_t num_kv = kv_tokens.size(1);
+
+    const torch::Tensor qn = run_layernorm_bf16_safe(q_norm, q_in);
+    const torch::Tensor kvn = run_layernorm_bf16_safe(kv_norm, kv_tokens);
+
+    const torch::Tensor q = q_proj->forward(qn).view({batch, 1, num_heads_, head_dim_}).transpose(1, 2);
+    const torch::Tensor k = k_proj->forward(kvn).view({batch, num_kv, num_heads_, head_dim_}).transpose(1, 2);
+    const torch::Tensor v = v_proj->forward(kvn).view({batch, num_kv, num_heads_, head_dim_}).transpose(1, 2);
+
+    torch::Tensor scores = torch::matmul(q, k.transpose(-2, -1)) * scale_;
+    if (valid_mask.defined()) {
+        scores = torch::where(
+            valid_mask.view({batch, 1, 1, num_kv}),
+            scores,
+            torch::tensor(-1e4f, scores.options())
+        );
+    }
+
+    const torch::Tensor attn = torch::softmax(scores, -1);
+    const torch::Tensor ctx = torch::matmul(attn, v).transpose(1, 2).contiguous().view({batch, d_model_});
+    torch::Tensor out = out_proj->forward(ctx);
+    if (valid_mask.defined()) {
+        out = out * valid_mask.any(-1, /*keepdim=*/true).to(out.dtype());
+    }
+    return ffn->forward(out);
+}
+
 torch::nn::Sequential ActorCriticImpl::build_block(int64_t in_size, const std::vector<int64_t>& sizes, bool use_ln) {
     if (sizes.empty()) return nullptr;
 
@@ -165,6 +269,86 @@ torch::nn::Sequential ActorCriticImpl::build_block(int64_t in_size, const std::v
 }
 
 ActorCriticImpl::ActorCriticImpl(const ActorCriticConfig& config) {
+    if (config.use_tcern) {
+        TORCH_CHECK(
+            config.obs_size >= TCERN_FIXED_DIM && (config.obs_size - TCERN_FIXED_DIM) % TCERN_CAR_DIM == 0,
+            "TCERN requires DefaultObs layout (obs_size >= 164 and (obs_size - 164) divisible by 31), got ",
+            config.obs_size
+        );
+        is_tcern_ = true;
+        const int64_t num_other = (config.obs_size - TCERN_FIXED_DIM) / TCERN_CAR_DIM;
+        TORCH_CHECK(num_other % 2 == 1, "TCERN expected odd other-car count (2*M - 1), got ", num_other);
+        const int64_t max_team = (num_other + 1) / 2;
+        tcern_num_teammates_ = max_team - 1;
+        tcern_num_opponents_ = max_team;
+
+        const int64_t shared_dim = !config.shared_layers.empty() ? config.shared_layers.front() : 512;
+        const int64_t actor_dim = !config.actor_layers.empty() ? config.actor_layers.front() : 512;
+        const int64_t critic_dim = !config.critic_layers.empty() ? config.critic_layers.front() : 768;
+
+        constexpr int64_t ego_dim = 256;
+        constexpr int64_t attn_dim = 128;
+        constexpr int64_t pad_dim = 64;
+        constexpr int64_t fuse_in_dim = ego_dim + attn_dim + attn_dim + pad_dim; // 576
+
+        shared_ego_stem_ = register_module("shared_ego_stem", NormLinearSiLU(TCERN_EGO_DIM, ego_dim));
+        shared_pad_stem_ = register_module("shared_pad_stem", NormLinearSiLU(TCERN_PADS_DIM, pad_dim));
+        shared_ball_proj_ = register_module("shared_ball_proj", NormLinearSiLU(TCERN_BALL_DIM, attn_dim));
+        shared_ball_horizon_emb_ = register_parameter(
+            "shared_ball_horizon_emb",
+            torch::zeros({1, TCERN_BALL_STEPS, attn_dim})
+        );
+        torch::nn::init::normal_(shared_ball_horizon_emb_, 0.0, 0.02);
+        shared_ball_attn_ = register_module("shared_ball_attn", CrossAttnBlock(ego_dim, attn_dim, 4, attn_dim * 2));
+
+        shared_car_proj_ = register_module("shared_car_proj", NormLinearSiLU(TCERN_CAR_DIM, attn_dim));
+        if (tcern_num_teammates_ > 0) {
+            shared_teammate_role_ = register_parameter("shared_teammate_role", torch::zeros({attn_dim}));
+            torch::nn::init::normal_(shared_teammate_role_, 0.0, 0.02);
+        }
+        shared_opponent_role_ = register_parameter("shared_opponent_role", torch::zeros({attn_dim}));
+        torch::nn::init::normal_(shared_opponent_role_, 0.0, 0.02);
+        shared_car_attn_ = register_module("shared_car_attn", CrossAttnBlock(ego_dim, attn_dim, 4, attn_dim * 2));
+
+        shared_fuse_proj_ = register_module("shared_fuse_proj", NormLinearSiLU(fuse_in_dim, shared_dim));
+        shared_res_blocks_ = register_module("shared_res_blocks", torch::nn::ModuleList());
+        for (int i = 0; i < 2; ++i) {
+            shared_res_blocks_->push_back(PreLNSwiGLUBlock(shared_dim, shared_dim * 2, 1.0 / std::sqrt(4.0)));
+        }
+
+        actor_res_blocks_ = register_module("actor_res_blocks", torch::nn::ModuleList());
+        if (actor_dim != shared_dim) {
+            actor_mlp_ = register_module("actor_mlp", build_block(shared_dim, {actor_dim}, config.use_layer_norm));
+        }
+        for (int i = 0; i < 2; ++i) {
+            actor_res_blocks_->push_back(PreLNSwiGLUBlock(actor_dim, actor_dim * 2, 1.0 / std::sqrt(4.0)));
+        }
+        actor_final_norm_ = register_module("actor_final_norm", torch::nn::LayerNorm(torch::nn::LayerNormOptions({actor_dim})));
+
+        critic_in_proj_ = register_module("critic_in_proj", NormLinearSiLU(shared_dim, critic_dim));
+        critic_res_blocks_ = register_module("critic_res_blocks", torch::nn::ModuleList());
+        for (int i = 0; i < 3; ++i) {
+            critic_res_blocks_->push_back(PreLNSwiGLUBlock(critic_dim, critic_dim * 2, 1.0 / std::sqrt(6.0)));
+        }
+        critic_final_norm_ = register_module("critic_final_norm", torch::nn::LayerNorm(torch::nn::LayerNormOptions({critic_dim})));
+
+        actor_head_ = register_module("actor_head", torch::nn::Linear(actor_dim, config.action_size));
+        torch::nn::init::orthogonal_(actor_head_->weight, 0.01);
+        torch::nn::init::constant_(actor_head_->bias, 0.0);
+
+        critic_head_ = register_module("critic_head", torch::nn::Linear(critic_dim, 1));
+        torch::nn::init::orthogonal_(critic_head_->weight, 1.0);
+        torch::nn::init::constant_(critic_head_->bias, 0.0);
+
+        input_weight_names_ = {
+            "shared_ego_stem.linear.weight",
+            "shared_pad_stem.linear.weight",
+            "shared_ball_proj.linear.weight",
+            "shared_car_proj.linear.weight"
+        };
+        return;
+    }
+
     // Build shared layers.
     int64_t shared_out_size = config.obs_size;
     if (!config.shared_layers.empty()) {
@@ -212,18 +396,18 @@ std::vector<ParamInfo> ActorCriticImpl::parameter_layout() const {
         const bool is_head = module == "actor_head" || module == "critic_head";
 
         ParamSection section;
-        if (module == "shared_mlp") {
+        if (module.rfind("shared_", 0) == 0) {
             section = ParamSection::Shared;
-        } else if (module == "actor_mlp" || module == "actor_head") {
+        } else if (module.rfind("actor_", 0) == 0) {
             section = ParamSection::Actor;
-        } else if (module == "critic_mlp" || module == "critic_head") {
+        } else if (module.rfind("critic_", 0) == 0) {
             section = ParamSection::Critic;
         } else {
             throw std::logic_error("Unclassified ActorCritic parameter: " + name);
         }
 
         ParamKind kind = ParamKind::HiddenWeight;
-        if (item.value().dim() == 1) {
+        if (item.value().dim() != 2) {
             kind = ParamKind::Vector;
         } else if (is_head || std::find(input_weight_names_.begin(), input_weight_names_.end(), name) != input_weight_names_.end()) {
             kind = ParamKind::IOWeight;
@@ -258,7 +442,68 @@ void ActorCriticImpl::load_weights(const std::string& path) {
     }
 }
 
+torch::Tensor ActorCriticImpl::forward_tcern_shared(torch::Tensor obs) {
+    const int64_t batch = obs.size(0);
+    const torch::Tensor ball_tokens_raw = obs.narrow(1, 0, TCERN_BALL_TOTAL_DIM).view({batch, TCERN_BALL_STEPS, TCERN_BALL_DIM});
+    const torch::Tensor pad_raw = obs.narrow(1, TCERN_BALL_TOTAL_DIM, TCERN_PADS_DIM);
+    const torch::Tensor ego_raw = obs.narrow(1, TCERN_BALL_TOTAL_DIM + TCERN_PADS_DIM, TCERN_EGO_DIM);
+
+    const torch::Tensor ego_feat = shared_ego_stem_->forward(ego_raw);
+    const torch::Tensor pad_feat = shared_pad_stem_->forward(pad_raw);
+
+    const torch::Tensor ball_proj = shared_ball_proj_->forward(ball_tokens_raw) + shared_ball_horizon_emb_;
+    const torch::Tensor traj_ctx = shared_ball_attn_->forward(ego_feat, ball_proj);
+
+    const int64_t num_other = tcern_num_teammates_ + tcern_num_opponents_;
+    const torch::Tensor cars_raw = obs.narrow(1, TCERN_FIXED_DIM, num_other * TCERN_CAR_DIM)
+                                       .view({batch, num_other, TCERN_CAR_DIM});
+    const torch::Tensor car_valid = cars_raw.abs().sum(-1) > 1e-6f;
+
+    torch::Tensor car_proj = shared_car_proj_->forward(cars_raw);
+    if (tcern_num_teammates_ > 0) {
+        const torch::Tensor tm = car_proj.narrow(1, 0, tcern_num_teammates_) + shared_teammate_role_.view({1, 1, -1});
+        const torch::Tensor op = car_proj.narrow(1, tcern_num_teammates_, tcern_num_opponents_) + shared_opponent_role_.view({1, 1, -1});
+        car_proj = torch::cat({tm, op}, 1);
+    } else {
+        car_proj = car_proj + shared_opponent_role_.view({1, 1, -1});
+    }
+    const torch::Tensor duel_ctx = shared_car_attn_->forward(ego_feat, car_proj, car_valid);
+
+    torch::Tensor x = shared_fuse_proj_->forward(torch::cat({ego_feat, traj_ctx, duel_ctx, pad_feat}, 1));
+    for (auto& blk : *shared_res_blocks_) {
+        x = blk->as<PreLNSwiGLUBlockImpl>()->forward(x);
+    }
+    return x;
+}
+
+torch::Tensor ActorCriticImpl::forward_tcern_actor(torch::Tensor shared_features) {
+    torch::Tensor x = std::move(shared_features);
+    if (actor_mlp_) {
+        x = run_block(actor_mlp_, x);
+    }
+    for (auto& blk : *actor_res_blocks_) {
+        x = blk->as<PreLNSwiGLUBlockImpl>()->forward(x);
+    }
+    return run_layernorm_bf16_safe(actor_final_norm_, x);
+}
+
+torch::Tensor ActorCriticImpl::forward_tcern_critic(torch::Tensor shared_features) {
+    torch::Tensor x = critic_in_proj_->forward(shared_features);
+    for (auto& blk : *critic_res_blocks_) {
+        x = blk->as<PreLNSwiGLUBlockImpl>()->forward(x);
+    }
+    return run_layernorm_bf16_safe(critic_final_norm_, x);
+}
+
 std::tuple<torch::Tensor, torch::Tensor> ActorCriticImpl::forward(torch::Tensor obs) {
+    if (is_tcern_) {
+        const torch::Tensor shared_features = forward_tcern_shared(std::move(obs));
+        return {
+            actor_head_->forward(forward_tcern_actor(shared_features)),
+            critic_head_->forward(forward_tcern_critic(shared_features))
+        };
+    }
+
     torch::Tensor shared_features = obs;
     if (shared_mlp_) {
         shared_features = run_block(shared_mlp_, shared_features);
@@ -281,6 +526,10 @@ std::tuple<torch::Tensor, torch::Tensor> ActorCriticImpl::forward(torch::Tensor 
 }
 
 torch::Tensor ActorCriticImpl::forward_actor(torch::Tensor obs) {
+    if (is_tcern_) {
+        return actor_head_->forward(forward_tcern_actor(forward_tcern_shared(std::move(obs))));
+    }
+
     torch::Tensor shared_features = obs;
     if (shared_mlp_) {
         shared_features = run_block(shared_mlp_, shared_features);
@@ -292,6 +541,10 @@ torch::Tensor ActorCriticImpl::forward_actor(torch::Tensor obs) {
 }
 
 torch::Tensor ActorCriticImpl::forward_critic(torch::Tensor obs) {
+    if (is_tcern_) {
+        return critic_head_->forward(forward_tcern_critic(forward_tcern_shared(std::move(obs))));
+    }
+
     torch::Tensor shared_features = obs;
     if (shared_mlp_) {
         shared_features = run_block(shared_mlp_, shared_features);
@@ -367,6 +620,7 @@ void save_model(const ActorCritic& model, const ModelConfig& config, const std::
     config_archive.write("actor_layers", c10::IValue(config.network.actor_layers));
     config_archive.write("critic_layers", c10::IValue(config.network.critic_layers));
     config_archive.write("use_layer_norm", c10::IValue(config.network.use_layer_norm));
+    config_archive.write("use_tcern", c10::IValue(config.network.use_tcern));
     config_archive.write("max_players_per_team", c10::IValue(config.max_players_per_team));
     config_archive.write("ticks_per_step", c10::IValue(config.ticks_per_step));
     archive.write(CONFIG_KEY, config_archive);
@@ -409,6 +663,12 @@ std::optional<ModelConfig> read_model_config(const std::string& path) {
     config.network.actor_layers = read("actor_layers").toIntVector();
     config.network.critic_layers = read("critic_layers").toIntVector();
     config.network.use_layer_norm = read("use_layer_norm").toBool();
+    if (version >= 2) {
+        c10::IValue tcern_val;
+        if (config_archive.try_read("use_tcern", tcern_val)) {
+            config.network.use_tcern = tcern_val.toBool();
+        }
+    }
     config.max_players_per_team = read("max_players_per_team").toInt();
     config.ticks_per_step = read("ticks_per_step").toInt();
     return config;
@@ -424,6 +684,7 @@ std::string describe_model_config(const ModelConfig& config) {
     };
     return "obs_size " + std::to_string(config.network.obs_size) +
            ", action_size " + std::to_string(config.network.action_size) +
+           ", arch " + (config.network.use_tcern ? "TCERN" : "MLP") +
            ", shared_layers " + sizes(config.network.shared_layers) +
            ", actor_layers " + sizes(config.network.actor_layers) +
            ", critic_layers " + sizes(config.network.critic_layers) +

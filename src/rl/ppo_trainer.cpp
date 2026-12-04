@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <optional>
 #include <utility>
 
 namespace buta_ppo::rl {
@@ -180,48 +181,52 @@ void PPOTrainer::execute_minibatch_graph_logic() {
 }
 
 std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffer& buffer) {
+    c10::cuda::OptionalCUDAGuard train_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
     actor_critic_->train();
 
-    // Flatten buffers.
+    const torch::Device buf_dev = buffer.device();
+    const bool offloaded = (buf_dev != device_);
+
+    // Flatten and normalize on the buffer's device so offloaded buffers stay off cuda:0.
     const int64_t total_batch_size = buffer.obs_.size(0) * buffer.obs_.size(1);
+    torch::Tensor b_obs, b_actions, b_action_masks, b_log_probs, b_advantages, b_returns;
+    float explained_variance_val = 0.0f;
+    {
+        c10::cuda::OptionalCUDAGuard buf_guard(buf_dev.is_cuda() ? std::optional<c10::Device>(buf_dev) : std::nullopt);
+        b_obs = buffer.obs_.view({ total_batch_size, -1 });
+        b_actions = buffer.actions_.view({ total_batch_size });
+        b_action_masks = buffer.action_masks_.view({ total_batch_size, -1 });
+        b_log_probs = buffer.log_probs_.view({ total_batch_size });
+        b_advantages = buffer.advantages_.view({ total_batch_size });
+        b_returns = buffer.returns_.view({ total_batch_size });
 
-    torch::Tensor b_obs = buffer.obs_.view({ total_batch_size, -1 });
-    torch::Tensor b_actions = buffer.actions_.view({ total_batch_size });
-    torch::Tensor b_action_masks = buffer.action_masks_.view({ total_batch_size, -1 });
-    torch::Tensor b_log_probs = buffer.log_probs_.view({ total_batch_size });
-    torch::Tensor b_advantages = buffer.advantages_.view({ total_batch_size });
-    torch::Tensor b_returns = buffer.returns_.view({ total_batch_size });
+        const torch::Tensor explained_variance =
+            1.0f - (b_returns - buffer.values_.view({ total_batch_size })).var() / (b_returns.var() + 1e-8f);
+        explained_variance_val = explained_variance.item<float>();
 
-    // How much of the returns' variance the rollout's value predictions explained. Unlike the value loss, it doesn't
-    // grow with the reward scale. 1 is perfect, 0 is no better than predicting the mean.
-    const torch::Tensor explained_variance =
-        1.0f - (b_returns - buffer.values_.view({ total_batch_size })).var() / (b_returns.var() + 1e-8f);
+        b_advantages = (b_advantages - b_advantages.mean()) / (b_advantages.std() + 1e-8f);
 
-    // Norm advantages.
-    b_advantages = (b_advantages - b_advantages.mean()) / (b_advantages.std() + 1e-8f);
-
-    // Prepare index buffer.
-    if (!batch_indices_.defined() || batch_indices_.size(0) != total_batch_size) {
-        batch_indices_ = torch::empty({ total_batch_size }, torch::TensorOptions().device(device_).dtype(torch::kInt64));
+        if (!batch_indices_.defined() || batch_indices_.size(0) != total_batch_size || batch_indices_.device() != buf_dev) {
+            batch_indices_ = torch::empty({ total_batch_size }, torch::TensorOptions().device(buf_dev).dtype(torch::kInt64));
+        }
     }
 
-    // Prepare metrics.
+    // Prepare metrics on the training device.
     torch::Tensor total_policy_loss_tsr = torch::zeros({1}, torch::TensorOptions().device(device_));
     torch::Tensor total_value_loss_tsr = torch::zeros({1}, torch::TensorOptions().device(device_));
     torch::Tensor total_entropy_tsr = torch::zeros({1}, torch::TensorOptions().device(device_));
     torch::Tensor total_normalized_entropy_tsr = torch::zeros({1}, torch::TensorOptions().device(device_));
     torch::Tensor total_approx_kl_tsr = torch::zeros({1}, torch::TensorOptions().device(device_));
     torch::Tensor total_clip_fraction_tsr = torch::zeros({1}, torch::TensorOptions().device(device_));
-    
+
     int updates = 0;
-    // bool early_stop = false; // Ommited, was only used when KL divergence was monitored.
 
     // PPO Epoch loop.
     for (int epoch = 0; epoch < config_.epochs; ++epoch) {
-        // if (early_stop) break;
-
-        // Shuffle.
-        torch::randperm_out(batch_indices_, total_batch_size);
+        {
+            c10::cuda::OptionalCUDAGuard buf_guard(buf_dev.is_cuda() ? std::optional<c10::Device>(buf_dev) : std::nullopt);
+            torch::randperm_out(batch_indices_, total_batch_size);
+        }
 
         for (int64_t start = 0; start < total_batch_size; start += config_.mini_batch_size) {
             const int64_t end = std::min(start + config_.mini_batch_size, total_batch_size);
@@ -247,20 +252,49 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
                 static_value_loss_ = torch::zeros({1}, float_opts);
                 static_entropy_ = torch::zeros({1}, float_opts);
                 static_normalized_entropy_ = torch::zeros({1}, float_opts);
+
+                if (offloaded) {
+                    c10::cuda::OptionalCUDAGuard buf_guard(buf_dev.is_cuda() ? std::optional<c10::Device>(buf_dev) : std::nullopt);
+                    const auto b_float_opts = torch::TensorOptions().device(buf_dev).dtype(torch::kFloat32);
+                    const auto b_int_opts = torch::TensorOptions().device(buf_dev).dtype(torch::kInt64);
+                    const auto b_bool_opts = torch::TensorOptions().device(buf_dev).dtype(torch::kBool);
+                    stage_mb_obs_ = torch::empty({mb_size, b_obs.size(1)}, b_float_opts);
+                    stage_mb_actions_ = torch::empty({mb_size}, b_int_opts);
+                    stage_mb_action_masks_ = torch::empty({mb_size, b_action_masks.size(1)}, b_bool_opts);
+                    stage_mb_old_log_probs_ = torch::empty({mb_size}, b_float_opts);
+                    stage_mb_advantages_ = torch::empty({mb_size}, b_float_opts);
+                    stage_mb_returns_ = torch::empty({mb_size}, b_float_opts);
+                }
             }
 
-            // The captured graph reads these buffers at fixed addresses, and `index_select_out` would reallocate them
-            // for a minibatch of another size. The runner sizes the rollout so every minibatch is the same size.
             TORCH_CHECK(mb_inds.size(0) == static_mb_obs_.size(0), "A minibatch has ", mb_inds.size(0),
                         " rows, but the captured training graph uses ", static_mb_obs_.size(0),
                         ". The steps per update must divide evenly by mini_batch_size.");
 
-            torch::index_select_out(static_mb_obs_, b_obs, 0, mb_inds);
-            torch::index_select_out(static_mb_actions_, b_actions, 0, mb_inds);
-            torch::index_select_out(static_mb_action_masks_, b_action_masks, 0, mb_inds);
-            torch::index_select_out(static_mb_old_log_probs_, b_log_probs, 0, mb_inds);
-            torch::index_select_out(static_mb_advantages_, b_advantages, 0, mb_inds);
-            torch::index_select_out(static_mb_returns_, b_returns, 0, mb_inds);
+            if (offloaded) {
+                {
+                    c10::cuda::OptionalCUDAGuard buf_guard(buf_dev.is_cuda() ? std::optional<c10::Device>(buf_dev) : std::nullopt);
+                    torch::index_select_out(stage_mb_obs_, b_obs, 0, mb_inds);
+                    torch::index_select_out(stage_mb_actions_, b_actions, 0, mb_inds);
+                    torch::index_select_out(stage_mb_action_masks_, b_action_masks, 0, mb_inds);
+                    torch::index_select_out(stage_mb_old_log_probs_, b_log_probs, 0, mb_inds);
+                    torch::index_select_out(stage_mb_advantages_, b_advantages, 0, mb_inds);
+                    torch::index_select_out(stage_mb_returns_, b_returns, 0, mb_inds);
+                }
+                static_mb_obs_.copy_(stage_mb_obs_, false);
+                static_mb_actions_.copy_(stage_mb_actions_, false);
+                static_mb_action_masks_.copy_(stage_mb_action_masks_, false);
+                static_mb_old_log_probs_.copy_(stage_mb_old_log_probs_, false);
+                static_mb_advantages_.copy_(stage_mb_advantages_, false);
+                static_mb_returns_.copy_(stage_mb_returns_, false);
+            } else {
+                torch::index_select_out(static_mb_obs_, b_obs, 0, mb_inds);
+                torch::index_select_out(static_mb_actions_, b_actions, 0, mb_inds);
+                torch::index_select_out(static_mb_action_masks_, b_action_masks, 0, mb_inds);
+                torch::index_select_out(static_mb_old_log_probs_, b_log_probs, 0, mb_inds);
+                torch::index_select_out(static_mb_advantages_, b_advantages, 0, mb_inds);
+                torch::index_select_out(static_mb_returns_, b_returns, 0, mb_inds);
+            }
 
             if (!graph_captured_) {
 
@@ -338,7 +372,7 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
         {"normalized_entropy", total_normalized_entropy_tsr.item<float>() / std::max(1, updates)},
         {"approx_kl", total_approx_kl_tsr.item<float>() / std::max(1, updates)},
         {"clip_fraction", total_clip_fraction_tsr.item<float>() / std::max(1, updates)},
-        {"explained_variance", explained_variance.item<float>()},
+        {"explained_variance", explained_variance_val},
         {"lr_scale", lr_scale_value_}
     };
 }

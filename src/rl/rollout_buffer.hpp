@@ -85,6 +85,7 @@ public:
     );
 
     [[nodiscard]] size_t get_buffer_size() const { return buffer_size_; };
+    [[nodiscard]] torch::Device device() const { return device_; }
 };
 
 

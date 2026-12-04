@@ -1,5 +1,6 @@
 // buta-ppo/src/main.cpp
 #include "rl/ppo_runner.hpp"
+#include "rl/training_plan.hpp"
 #include "state/setters.hpp"
 #include "reward/rewards.hpp"
 #include "metric/metrics.hpp"
@@ -7,8 +8,11 @@
 #include "platform/process.hpp"
 #include "util/console.hpp"
 
-#include <iostream>
 #include <atomic>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
 
 namespace ffi = buta_ppo::ffi;
 using namespace buta_ppo::rl;
@@ -20,7 +24,7 @@ using namespace buta_ppo::external;
 
 std::atomic<bool> g_stop_training{false};
 
-int main() {
+int main(int argc, char* argv[]) {
     // Numbers in the console output get thousands separators: 1,234,567.
     buta_ppo::util::use_thousands_separators(std::cout);
     // Ctrl+C, the stop request from a process manager (systemd, docker stop, Slurm), or on Windows Ctrl+Break or
@@ -36,96 +40,174 @@ int main() {
         return 1;
     }
 
-    RunnerConfig config;
+    RunnerConfig base;
 
-    config.bot_name = "default";
-    config.render = false;
-    // Render only: the policy plays its most likely action, as the deployed bot does. False samples like in training.
-    config.render_best_action = true;
-    // Render only: external bots that drive a team instead of the policy (see src/external/bots.hpp).
-    // auto nexto = create_nexto_bot("src/external/nexto/nexto-model.pt");
-    // config.render_external_bots = {{nexto, ffi::Team::Orange},
-    //                                {nexto, ffi::Team::Blue}};
+    base.bot_name = "carnage_buta";
+    base.render = false;
+    base.render_best_action = true;
+    base.benchmark = false;
+    base.use_dual_gpu = true;
 
-    // Instead of training, measures thread counts, CPU pinning and env counts for this config, then prints the fastest
-    // as the num_threads, num_envs, main_thread_cpus and worker_cpus lines below. See docs/performance.md.
-    config.benchmark = false;
+    std::string checkpoint_dir = "checkpoints";
+    int64_t max_steps_this_call = 0;
+    size_t cli_num_envs = 0;
 
-    config.match_distributions = {
-        {1, 1, 0.45f},
-        {2, 2, 0.30f},
-        {3, 3, 0.25f}
-    };
-    config.max_players_per_team = 3;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--benchmark") {
+            base.benchmark = true;
+        } else if (arg == "--render") {
+            base.render = true;
+        } else if (arg == "--single-gpu") {
+            base.use_dual_gpu = false;
+        } else if (arg == "--num-envs" && i + 1 < argc) {
+            cli_num_envs = static_cast<size_t>(std::stoull(argv[++i]));
+        } else if (arg == "--max-steps" && i + 1 < argc) {
+            max_steps_this_call = std::stoll(argv[++i]);
+        } else if (arg == "--checkpoint-dir" && i + 1 < argc) {
+            checkpoint_dir = argv[++i];
+        } else {
+            std::cerr << "[ERROR] Unknown argument: " << arg << "\n";
+            return 1;
+        }
+    }
 
-    config.setter_distributions = {
-        {create_default_kickoff_setter(), 0.30f},
-        {create_random_state_setter(true, true, true), 0.35f},
-        {create_random_state_setter(true, true, false), 0.35f}
-    };
+    // Immutable across all stages of a training plan: size slots for up to 3v3 / 1v3.
+    base.max_players_per_team = 3;
+    base.ticks_per_step = 8;
+    base.num_envs = cli_num_envs; // 0 = auto-sized from target_steps_per_agent per stage.
+    base.num_threads = 0;
 
-    // Besides a goal, episodes end when no car touches the ball for this long, or once they last this long.
-    // 0 turns a limit off.
-    config.no_touch_timeout_seconds = 10.0f;
-    config.episode_time_limit_seconds = 150.0f;
-    
-    config.reward_entries = {
+    // Custom TCERN architecture (Ego + BallTraj Cross-Attn + Car Cross-Attn + Pre-LN SwiGLU ResNet; ~13.29M total).
+    base.ac_cfg.use_tcern = true;
+    base.ac_cfg.shared_layers = { 512 };
+    base.ac_cfg.actor_layers  = { 512 };
+    base.ac_cfg.critic_layers = { 576 };
+    base.ac_cfg.use_layer_norm = true;
+
+    // Dual-T4 Kaggle rollout & batch setup (learner/TCERN on cuda:0, RolloutBuffer/PFSP on cuda:1).
+    base.target_steps_per_update = 200'000;
+    base.num_minibatches = 4;
+    base.target_steps_per_agent = 160;
+    base.steps_per_checkpoint = 15'000'000;
+    base.steps_per_log = 500'000;
+
+    base.no_touch_timeout_seconds = 10.0f;
+    base.episode_time_limit_seconds = 120.0f;
+
+    // Baseline rewards; custom championship rewards can be swapped in here before Stage 1 starts.
+    base.reward_entries = {
         {"VelocityToBall", create_velocity_to_ball_reward(), 0.1f},
         {"VelocityBallToGoal", create_velocity_ball_to_goal_reward(), 0.5f},
         {"TouchBall", create_touch_ball_reward(), 1.0f},
         {"Goal", create_goal_reward(), 50.0f, {.opp_scale = 1.0f}}
     };
 
-    config.metric_entries = {
+    base.metric_entries = {
         {"InAirRatio", create_in_air_ratio_metric()}
     };
 
-    config.num_envs = 500;     // 0 picks the env count from target_steps_per_agent below.
-    config.num_threads = 0;    // 0 = one per CPU in worker_cpus, or every CPU but one when unpinned.
-    config.ticks_per_step = 8;
+    // Muon on 2D hidden/attention weights, AdamW on stems/heads/vectors, conservative critic LR.
+    base.ppo_cfg.optimizer = OptimizerConfig::muon(3e-4f, 2.5e-4f, 0.01f);
+    base.ppo_cfg.optimizer.critic.with_lr(2e-4f);
+    base.ppo_cfg.epochs = 2;
+    base.ppo_cfg.clip_ratio = 0.20f;
+    base.ppo_cfg.value_coef = 0.50f;
+    base.ppo_cfg.max_grad_norm = 0.50f;
+    base.ppo_cfg.gae_lambda = 0.95f;
+    base.ppo_cfg.gae_gamma = 0.990f;
+    base.ppo_cfg.entropy_coef = 0.050f;
 
-    // Optional CPU pinning by logical CPU id (Linux: `lscpu -e`; Windows: Task Manager's CPU graph set to logical
-    // processors). Empty leaves the threads unpinned. Whether pinning helps depends on the CPU, so let benchmark mode
-    // compare it with unpinned setups and copy its lines here.
-    // config.main_thread_cpus = {0};
-    // config.worker_cpus = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+    base.pfsp_cfg.envs = 0.30f;
+    base.pfsp_cfg.versions = 5;
+    base.eval_cfg.steps_per_eval = 50'000'000;
 
-    config.target_steps_per_update = 100'000;
-    config.num_minibatches = 2;
-    config.target_steps_per_agent = 100;   // Steps each agent collects per update. Sets the env count when num_envs is 0.
-
-    // Lifetime steps between checkpoints saved during training. 0 only saves when training ends or is interrupted.
-    config.steps_per_checkpoint = 100'000'000;
-
-    // Lifetime steps between TensorBoard logs, each aggregating the updates since the last. 0 logs every update.
-    config.steps_per_log = 500'000;
-
-    config.ac_cfg.shared_layers = { 1280, 1280, 1024 };
-    config.ac_cfg.actor_layers  = { 768, 512 };
-    config.ac_cfg.critic_layers = { 1024, 768 };
-    config.ac_cfg.use_layer_norm = true;
-
-    // Presets: OptimizerConfig::adam(lr), ::adamw(lr, wd), ::muon(muon_lr, adamw_lr, wd).
-    // Sections (shared / actor / critic) and groups within them can be adjusted afterwards, e.g. `.critic.with_lr(1e-4f)`.
-    // muon lr is scaled to be comparable to adam lr.
-    config.ppo_cfg.optimizer = OptimizerConfig::muon(3e-4f, 3e-4f, 0.01f);
-    config.ppo_cfg.entropy_coef = 0.035f;
-    config.ppo_cfg.epochs = 1;
-
-    // PFSP: fraction of even-team envs playing past versions, and how many versions are played each update.
-    config.pfsp_cfg.envs = 0.2f;
-    config.pfsp_cfg.versions = 2;
-
-    // Evaluation: every steps_per_eval, the learner plays fixed past versions and Nexto, and gets a Bradley-Terry Elo per
-    // team size on Nexto's scale (Nexto = 1500).
-    config.eval_cfg.steps_per_eval = 50'000'000;
-
+    const std::vector<TrainingStage> stages = {
+        {
+            "Stage 1: 1v1 Foundation",
+            2'000'000'000LL,
+            [](RunnerConfig& c) {
+                c.match_distributions = {{1, 1, 1.0f}};
+                c.setter_distributions = {
+                    {create_default_kickoff_setter(), 0.40f},
+                    {create_random_state_setter(true, true, true), 0.35f},
+                    {create_random_state_setter(true, true, false), 0.25f}
+                };
+                c.ppo_cfg.gae_gamma = 0.990f;
+                c.ppo_cfg.entropy_coef = 0.050f;
+            }
+        },
+        {
+            "Stage 2: 1v1 SSL Mechanics",
+            20'000'000'000LL,
+            [](RunnerConfig& c) {
+                c.match_distributions = {{1, 1, 1.0f}};
+                c.setter_distributions = {
+                    {create_default_kickoff_setter(), 0.35f},
+                    {create_random_state_setter(true, true, true), 0.25f},
+                    {create_random_state_setter(true, true, false), 0.40f}
+                };
+                c.ppo_cfg.gae_gamma = 0.995f;
+                c.ppo_cfg.entropy_coef = 0.030f;
+            }
+        },
+        {
+            "Stage 3: 2v2 Championship",
+            35'000'000'000LL,
+            [](RunnerConfig& c) {
+                c.match_distributions = {
+                    {2, 2, 0.80f},
+                    {1, 1, 0.20f}
+                };
+                c.ppo_cfg.gae_gamma = 0.997f;
+                c.ppo_cfg.entropy_coef = 0.025f;
+            }
+        },
+        {
+            "Stage 4: 3v3 Championship",
+            50'000'000'000LL,
+            [](RunnerConfig& c) {
+                c.match_distributions = {
+                    {3, 3, 0.65f},
+                    {2, 2, 0.20f},
+                    {1, 1, 0.15f}
+                };
+                c.ppo_cfg.gae_gamma = 0.997f;
+                c.ppo_cfg.entropy_coef = 0.020f;
+            }
+        },
+        {
+            "Stage 5: 1v2 Outnumbered",
+            100'000'000'000LL,
+            [](RunnerConfig& c) {
+                c.match_distributions = {
+                    {1, 2, 0.85f},
+                    {1, 1, 0.15f}
+                };
+                c.ppo_cfg.gae_gamma = 0.998f;
+                c.ppo_cfg.entropy_coef = 0.018f;
+            }
+        },
+        {
+            "Stage 6: 1v3 Championship Polish",
+            150'000'000'000LL,
+            [](RunnerConfig& c) {
+                c.match_distributions = {
+                    {1, 3, 0.85f},
+                    {1, 1, 0.05f},
+                    {2, 2, 0.05f},
+                    {3, 3, 0.05f}
+                };
+                c.ppo_cfg.gae_gamma = 0.998f;
+                c.ppo_cfg.entropy_coef = 0.015f;
+                c.ppo_cfg.clip_ratio = 0.15f;
+                c.ppo_cfg.lr_schedule = LrSchedule::linear(100'000'000'000LL, 145'000'000'000LL, 1.0f, 0.25f);
+            }
+        }
+    };
 
     try {
-        PPORunner runner(config);
-        // Trains for at most this many updates (~100M steps with this config), then saves a checkpoint and exits.
-        // Rerunning resumes from that checkpoint.
-        runner.run(1'000, g_stop_training, "checkpoints");
+        run_training_plan(base, stages, g_stop_training, checkpoint_dir, max_steps_this_call);
     } catch (const std::exception& e) {
         std::cerr << "[ERROR] " << e.what() << "\n";
         return 1;
