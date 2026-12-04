@@ -115,7 +115,7 @@ int main(int argc, char* argv[]) {
     base.ppo_cfg.max_grad_norm = 0.50f;
     base.ppo_cfg.gae_lambda = 0.95f;
     base.ppo_cfg.gae_gamma = 0.990f;
-    base.ppo_cfg.entropy_coef = 0.050f;
+    base.ppo_cfg.entropy_coef = 0.020f;
 
     base.pfsp_cfg.envs = 0.30f;
     base.pfsp_cfg.versions = 5;
@@ -134,7 +134,7 @@ int main(int argc, char* argv[]) {
                     {create_random_state_setter(true, true, false), 0.25f}
                 };
                 c.ppo_cfg.gae_gamma = 0.990f;
-                c.ppo_cfg.entropy_coef = 0.050f;
+                c.ppo_cfg.entropy_coef = 0.020f;
             }
         }
     };
