@@ -80,6 +80,13 @@ if(BUILD_RUST_BRIDGE)
         src/reward/velocity_ball_to_goal.cpp
         src/reward/face_ball.cpp
         src/reward/air_reward.cpp
+        src/reward/consecutive_touch.cpp
+        src/reward/goal_speed.cpp
+        src/reward/boost_pickup.cpp
+        src/reward/supersonic_speed.cpp
+        src/reward/supersonic_boost_waste.cpp
+        src/reward/grounded_idle.cpp
+        src/reward/air_touch.cpp
         src/rl/rating.cpp
         src/rl/eval_ledger.cpp
         src/rl/rollout_buffer.cpp
