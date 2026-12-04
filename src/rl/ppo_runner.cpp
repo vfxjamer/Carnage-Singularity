@@ -137,7 +137,7 @@ size_t RunnerConfig::total_envs() const {
 PPORunner::PPORunner(const RunnerConfig& config) : PPORunner(config, false) {}
 
 PPORunner::PPORunner(const RunnerConfig& config, bool benchmark_child)
-    : config_(config), device_(torch::cuda::is_available() ? torch::kCUDA : torch::kCPU),
+    : config_(config), device_(torch::cuda::is_available() ? torch::Device(torch::kCUDA, 0) : torch::Device(torch::kCPU)),
       offload_device_(device_), benchmark_child_(benchmark_child) {
     // Training runs at full speed even while another window is in front, and the main thread isn't held up by the
     // workers it wakes.
@@ -151,7 +151,7 @@ PPORunner::PPORunner(const RunnerConfig& config, bool benchmark_child)
         if (!benchmark_child_) {
             std::cout << "CUDA detected. Running learner on " << device_;
             if (offload_device_ != device_) {
-                std::cout << ", offloading RolloutBuffer & PFSP opponents to " << offload_device_;
+                std::cout << " + data-parallel training & RolloutBuffer/PFSP offload on " << offload_device_;
             }
             std::cout << ".\n";
         }
@@ -419,7 +419,16 @@ void PPORunner::setup_dimensions_and_buffers() {
     actor_critic_ = ActorCritic(config_.ac_cfg);
     actor_critic_->to(device_);
 
-    trainer_ = std::make_unique<PPOTrainer>(config_.ppo_cfg, actor_critic_, device_, !benchmark_child_);
+    ActorCritic replica_ac{nullptr};
+    if (offload_device_.is_cuda() && offload_device_ != device_) {
+        c10::cuda::OptionalCUDAGuard sec_guard(offload_device_);
+        replica_ac = ActorCritic(config_.ac_cfg);
+        replica_ac->to(offload_device_);
+    }
+
+    trainer_ = std::make_unique<PPOTrainer>(
+        config_.ppo_cfg, actor_critic_, device_, !benchmark_child_, replica_ac, offload_device_
+    );
 
     // Opponent slots only run inference, so their weights never need gradients (placed on offload_device_).
     {
@@ -527,7 +536,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> PPORunner::inference_gra
     group.obs_gpu.copy_(group.obs_src, true);
     group.masks_gpu.copy_(group.masks_src, true);
 
-    auto [actions, log_probs, values] = actor_critic_->get_action_and_value(group.obs_gpu, group.masks_gpu);
+    torch::Tensor actions, log_probs, values;
+    {
+        AmpAutocastGuard amp_guard(device_);
+        std::tie(actions, log_probs, values) = actor_critic_->get_action_and_value(group.obs_gpu, group.masks_gpu);
+    }
 
     // Non-blocking, since synchronizing isn't allowed during capture. `infer_group` syncs after replay.
     group.actions_cpu.copy_(actions.to(torch::kInt32), true);
@@ -548,6 +561,7 @@ void PPORunner::opponent_inference_graph_logic(RolloutGroup& group) {
         fork.block(slot_stream);
         {
             at::cuda::CUDAStreamGuard stream_guard(slot_stream);
+            AmpAutocastGuard amp_guard(offload_device_);
             opp.obs_gpu.copy_(opp.obs_src, true);
             opp.masks_gpu.copy_(opp.masks_src, true);
             const torch::Tensor opp_actions = opponent_slots_[slot]->sample_action(opp.obs_gpu, opp.masks_gpu);
@@ -777,9 +791,10 @@ double PPORunner::collect_rollout() {
         torch::Tensor truncated_values;
         {
             c10::cuda::OptionalCUDAGuard dev_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
+            AmpAutocastGuard amp_guard(device_);
             torch::Tensor deferred_obs_gpu = torch::from_blob(deferred_obs_.data(), {n, static_cast<int64_t>(obs_size_)}, torch::kFloat32).to(device_);
             torch::NoGradGuard no_grad;
-            truncated_values = actor_critic_->forward_critic(deferred_obs_gpu).squeeze(-1);
+            truncated_values = actor_critic_->forward_critic(deferred_obs_gpu).squeeze(-1).to(torch::kFloat32);
         }
 
         c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
@@ -1005,6 +1020,10 @@ void PPORunner::write_log_window() {
     };
     log_scalar("Performance/Total_SPS", global_step_, steps / window.update_seconds);
     log_scalar("Performance/Rollout_SPS", global_step_, steps / window.rollout_seconds);
+    log_scalar("Performance/Collection_SPS", global_step_, steps / std::max(1e-9, window.rollout_seconds));
+    log_scalar("Performance/Consumption_SPS", global_step_, steps / std::max(1e-9, window.consumption_seconds));
+    log_scalar("Performance/Collection_Time", global_step_, window.rollout_seconds);
+    log_scalar("Performance/Consumption_Time", global_step_, window.consumption_seconds);
     log_scalar("Performance/Rollout_Physics_Wait", global_step_, window.physics_wait_seconds / window.rollout_seconds);
 
     // What the envs cost to step since the last log. Touches and repredictions explain most of the step time's rise
@@ -1169,16 +1188,20 @@ void PPORunner::run_training(int num_updates, const std::atomic<bool>& stop_flag
         const std::chrono::duration<double> update_time = t_end - t_start;
         const std::chrono::duration<double> rollout_time = rollout_end - rollout_start;
         const std::chrono::duration<double> gae_time = gae_end - gae_start;
-        const double train_time = update_time.count() - rollout_time.count() - gae_time.count();
+        const double collection_time = rollout_time.count();
+        const double train_time = update_time.count() - collection_time - gae_time.count();
+        const double consumption_time = gae_time.count() + train_time;
 
         const double total_sps = total_steps_per_update_ / update_time.count();
-        const double rollout_sps = total_steps_per_update_ / rollout_time.count();
-        const double physics_wait_percent = 100.0 * physics_wait_seconds / rollout_time.count();
+        const double collection_sps = total_steps_per_update_ / std::max(1e-9, collection_time);
+        const double consumption_sps = total_steps_per_update_ / std::max(1e-9, consumption_time);
+        const double physics_wait_percent = 100.0 * physics_wait_seconds / std::max(1e-9, collection_time);
 
         log_window_.steps += total_steps_per_update_;
         log_window_.updates++;
         log_window_.update_seconds += update_time.count();
-        log_window_.rollout_seconds += rollout_time.count();
+        log_window_.rollout_seconds += collection_time;
+        log_window_.consumption_seconds += consumption_time;
         log_window_.physics_wait_seconds += physics_wait_seconds;
         for (const auto& [name, value] : metrics) {
             log_window_.train_metrics[name] += value;
@@ -1191,13 +1214,14 @@ void PPORunner::run_training(int num_updates, const std::atomic<bool>& stop_flag
 
         std::cout << "Update: " << update 
                   << "\nLifetime Steps: " << global_step_
+                  << " (Batch: " << total_steps_per_update_ << ", Minibatch: " << config_.ppo_cfg.mini_batch_size << ")"
                   << "\n | Total SPS:   " << static_cast<int64_t>(total_sps)
-                  << "\n |  | Rollout:  " << static_cast<int64_t>(rollout_sps)
+                  << "\n |  | Collect:  " << static_cast<int64_t>(collection_sps)
+                  << "\n |  | Consume:  " << static_cast<int64_t>(consumption_sps)
                   << "\n | Time:        " << std::fixed << std::setprecision(4) << update_time.count() << "s"
-                  << "\n |  | Rollout:  " << rollout_time.count() << "s"
-                  << "\n |  | GAE:      " << gae_time.count() << "s"
-                  << "\n |  | Train:    " << train_time << "s"
-                  << "\n | Phys Wait:   " << std::setprecision(1) << physics_wait_percent << "% of rollout"
+                  << "\n |  | Collect:  " << collection_time << "s"
+                  << "\n |  | Consume:  " << consumption_time << "s (GAE " << gae_time.count() << "s, Train " << train_time << "s)"
+                  << "\n | Phys Wait:   " << std::setprecision(1) << physics_wait_percent << "% of collection"
                   << "\n | Policy Loss: " << std::defaultfloat << std::setprecision(6) << metrics.at("policy_loss")
                   << "\n | Value Loss:  " << metrics.at("value_loss")
                   << "\n | Entropy:     " << metrics.at("entropy")

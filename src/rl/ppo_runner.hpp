@@ -429,6 +429,7 @@ private:
         int64_t updates = 0;
         double update_seconds = 0.0;
         double rollout_seconds = 0.0;
+        double consumption_seconds = 0.0;
         double physics_wait_seconds = 0.0; // Part of the rollout the main thread spent waiting for the env workers.
         uint64_t goals = 0;
         uint64_t no_touch_truncations = 0;

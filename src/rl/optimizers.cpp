@@ -1,6 +1,8 @@
 // buta-ppo/src/rl/optimizers.cpp
 #include "optimizers.hpp"
 
+#include <ATen/cuda/CUDAContext.h>
+
 #include <algorithm>
 #include <cmath>
 #include <numbers>
@@ -107,11 +109,12 @@ private:
     std::vector<torch::Tensor> neg_lrs_;
     torch::Tensor decay_;
 
-    // Approximates the nearest semi-orthogonal matrix to `g` with a quintic Newton-Schulz iteration in bf16.
+    // Approximates the nearest semi-orthogonal matrix to `g` with quintic Newton-Schulz (bf16 on Ampere+, fp32 on <sm_80).
     static torch::Tensor newton_schulz(const torch::Tensor& g, int steps) {
         constexpr double a = 3.4445, b = -4.7750, c = 2.0315;
 
-        torch::Tensor x = g.to(torch::kBFloat16);
+        const bool use_bf16 = !g.is_cuda() || at::cuda::getDeviceProperties(g.device().index())->major >= 8;
+        torch::Tensor x = use_bf16 ? g.to(torch::kBFloat16) : g.to(torch::kFloat32);
         const bool transposed = g.size(0) > g.size(1);
         if (transposed) x = x.mT();
         x = x / x.norm().clamp_min(1e-7);

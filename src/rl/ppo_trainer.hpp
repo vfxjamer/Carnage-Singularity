@@ -6,9 +6,11 @@
 
 #include <torch/torch.h>
 #include <ATen/autocast_mode.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGraph.h>
 
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <string>
 #include <vector>
@@ -41,27 +43,44 @@ struct PPOConfig {
 };
 
 /**
- * @brief Enforces BFloat16 mixed-precision within scoped execution blocks.
+ * @brief Returns BF16 on Ampere+ (sm >= 80) and FP16 Tensor Core dtype on Turing/Volta (sm < 80).
  */
-struct BFloat16AutocastGuard {
-    bool prev_enabled;
-    c10::ScalarType prev_dtype;
+inline c10::ScalarType preferred_amp_dtype(torch::Device device) {
+    if (!device.is_cuda()) return torch::kFloat32;
+    const auto idx = device.index() >= 0 ? device.index() : 0;
+    const auto* props = at::cuda::getDeviceProperties(idx);
+    return props->major >= 8 ? torch::kBFloat16 : torch::kFloat16;
+}
 
-    BFloat16AutocastGuard() {
+/**
+ * @brief Enables hardware-native AMP mixed precision (BF16 on Ampere+, FP16 on Turing/Volta) for its scope.
+ */
+struct AmpAutocastGuard {
+    bool prev_enabled = false;
+    c10::ScalarType prev_dtype = torch::kFloat32;
+    bool active = false;
+
+    explicit AmpAutocastGuard(torch::Device device = torch::kCUDA) {
         prev_enabled = at::autocast::is_autocast_enabled(torch::kCUDA);
         prev_dtype = at::autocast::get_autocast_dtype(torch::kCUDA);
-
-        at::autocast::set_autocast_enabled(torch::kCUDA, true);
-        at::autocast::set_autocast_dtype(torch::kCUDA, torch::kBFloat16);
+        const auto target = preferred_amp_dtype(device);
+        if (target != torch::kFloat32) {
+            active = true;
+            at::autocast::set_autocast_enabled(torch::kCUDA, true);
+            at::autocast::set_autocast_dtype(torch::kCUDA, target);
+        }
     }
 
-    ~BFloat16AutocastGuard() {
-        at::autocast::set_autocast_enabled(torch::kCUDA, prev_enabled);
-        at::autocast::set_autocast_dtype(torch::kCUDA, prev_dtype);
-
-        at::autocast::clear_cache();
+    ~AmpAutocastGuard() {
+        if (active) {
+            at::autocast::set_autocast_enabled(torch::kCUDA, prev_enabled);
+            at::autocast::set_autocast_dtype(torch::kCUDA, prev_dtype);
+            at::autocast::clear_cache();
+        }
     }
 };
+
+using BFloat16AutocastGuard = AmpAutocastGuard;
 
 /**
  * @brief Core training class that encapsulates the model and updating it according to collected experience.
@@ -72,26 +91,43 @@ private:
     ActorCritic actor_critic_;
     torch::Device device_;
 
+    bool dual_gpu_train_ = false;
+    ActorCritic sec_actor_critic_{nullptr};
+    torch::Device sec_device_{torch::kCPU};
+
     std::vector<std::string> param_names_;
     std::vector<torch::Tensor> params_;
+    std::vector<torch::Tensor> sec_params_;
 
     // One graph-safe optimizer per distinct spec. Together they cover every parameter exactly once.
     std::vector<std::unique_ptr<GraphSafeOptimizer>> optimizers_;
     // Every learning rate is multiplied by it inside the training graph. See `set_lr_scale`.
     torch::Tensor lr_scale_;
     float lr_scale_value_ = 1.0f;
+    float amp_loss_scale_ = 1.0f;
 
-    // Reused grad handle list for clipping. Grads are re-created by each backward (set_to_none).
+    // Pre-allocated gradient buffers so graph capture and reduction operate on fixed tensor addresses.
     std::vector<torch::Tensor> grads_;
+    std::vector<torch::Tensor> sec_grads_;
+    std::vector<torch::Tensor> stage_grads_;
+    torch::Tensor flat_sec_grads_;
+    torch::Tensor flat_stage_grads_;
+    torch::Tensor flat_pri_params_;
+    torch::Tensor flat_sec_params_;
 
     // Mini-batch shuffling.
     torch::Tensor batch_indices_;
 
-    // CUDA Graph buffers.
+    // CUDA Graph state.
     at::cuda::CUDAGraph graph_;
+    at::cuda::CUDAGraph sec_graph_;
+    at::cuda::CUDAGraph step_graph_;
     bool graph_captured_ = false;
 
-    // Graph inputs.
+    int64_t pri_mb_size_ = 0;
+    int64_t sec_mb_size_ = 0;
+
+    // Graph inputs (primary).
     torch::Tensor static_mb_obs_;
     torch::Tensor static_mb_actions_;
     torch::Tensor static_mb_action_masks_;
@@ -99,7 +135,7 @@ private:
     torch::Tensor static_mb_advantages_;
     torch::Tensor static_mb_returns_;
 
-    // Staging inputs on the buffer's device when RolloutBuffer is offloaded to a second GPU.
+    // Staging inputs on the buffer's device when RolloutBuffer lives on a second GPU.
     torch::Tensor stage_mb_obs_;
     torch::Tensor stage_mb_actions_;
     torch::Tensor stage_mb_action_masks_;
@@ -107,7 +143,15 @@ private:
     torch::Tensor stage_mb_advantages_;
     torch::Tensor stage_mb_returns_;
 
-    // Graph outputs.
+    // Graph inputs (secondary worker GPU).
+    torch::Tensor sec_mb_obs_;
+    torch::Tensor sec_mb_actions_;
+    torch::Tensor sec_mb_action_masks_;
+    torch::Tensor sec_mb_old_log_probs_;
+    torch::Tensor sec_mb_advantages_;
+    torch::Tensor sec_mb_returns_;
+
+    // Graph outputs (primary & secondary).
     torch::Tensor static_policy_loss_;
     torch::Tensor static_approx_kl_;
     torch::Tensor static_clip_fraction_;
@@ -115,17 +159,32 @@ private:
     torch::Tensor static_entropy_;
     torch::Tensor static_normalized_entropy_;
 
-    // An implementations of torch utils' clip grad norm that works with CUDA graphs.
-    void graph_safe_clip_grad_norm(const std::vector<torch::Tensor>& grads, float max_norm);
+    torch::Tensor sec_policy_loss_;
+    torch::Tensor sec_approx_kl_;
+    torch::Tensor sec_clip_fraction_;
+    torch::Tensor sec_value_loss_;
+    torch::Tensor sec_entropy_;
+    torch::Tensor sec_normalized_entropy_;
 
-    // Every optimizer's state tensors, keyed `<state>.<parameter name>`.
+    void graph_safe_clip_grad_norm(const std::vector<torch::Tensor>& grads, float max_norm);
     [[nodiscard]] std::vector<std::pair<std::string, torch::Tensor>> optimizer_state() const;
+
+    void forward_backward_on(
+        ActorCritic& model, std::vector<torch::Tensor>& params, torch::Device dev,
+        const torch::Tensor& mb_obs, const torch::Tensor& mb_actions, const torch::Tensor& mb_masks,
+        const torch::Tensor& mb_old_log_probs, const torch::Tensor& mb_advantages, const torch::Tensor& mb_returns,
+        torch::Tensor& out_policy_loss, torch::Tensor& out_approx_kl, torch::Tensor& out_clip_fraction,
+        torch::Tensor& out_value_loss, torch::Tensor& out_entropy, torch::Tensor& out_normalized_entropy
+    );
+    void reduce_and_step_graph_logic();
 
 public:
     /**
      * @param verbose Whether to print the network's parameter counts.
      */
-    PPOTrainer(PPOConfig config, ActorCritic actor_critic, torch::Device device, bool verbose = true);
+    PPOTrainer(PPOConfig config, ActorCritic actor_critic, torch::Device device, bool verbose = true,
+               ActorCritic secondary_actor_critic = ActorCritic{nullptr},
+               std::optional<torch::Device> secondary_device = std::nullopt);
 
     /**
      * @brief Executes PPO optimization loop over collected rollouts.

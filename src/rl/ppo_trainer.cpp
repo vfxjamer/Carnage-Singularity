@@ -14,14 +14,14 @@
 
 namespace buta_ppo::rl {
 
-PPOTrainer::PPOTrainer(PPOConfig config, ActorCritic actor_critic, torch::Device device, bool verbose)
+PPOTrainer::PPOTrainer(PPOConfig config, ActorCritic actor_critic, torch::Device device, bool verbose,
+                       ActorCritic secondary_actor_critic, std::optional<torch::Device> secondary_device)
     : config_(config), actor_critic_(actor_critic), device_(device) {
     const std::vector<ParamInfo> layout = actor_critic_->parameter_layout();
     for (const auto& info : layout) {
         param_names_.push_back(info.name);
         params_.push_back(info.tensor);
     }
-    grads_.reserve(params_.size());
 
     int64_t shared_count = 0, actor_count = 0, critic_count = 0;
     for (const auto& info : layout) {
@@ -31,20 +31,80 @@ PPOTrainer::PPOTrainer(PPOConfig config, ActorCritic actor_critic, torch::Device
             case ParamSection::Critic: critic_count += info.tensor.numel(); break;
         }
     }
-    if (verbose) {
-        std::cout << "Model Parameters: " << shared_count + actor_count + critic_count
-                  << "\n | Shared: " << shared_count
-                  << "\n | Actor:  " << actor_count
-                  << "\n | Critic: " << critic_count << "\n";
-    }
 
     config_.lr_schedule.validate();
     lr_scale_ = torch::ones({}, torch::TensorOptions().device(device_).dtype(torch::kFloat32));
     optimizers_ = build_optimizers(layout, config_.optimizer, lr_scale_);
-    // std::cout << "Optimizers:\n";
-    // for (const auto& opt : optimizers_) {
-    //     std::cout << " | " << opt->describe() << "\n";
-    // }
+    amp_loss_scale_ = (preferred_amp_dtype(device_) == torch::kFloat16) ? 64.0f : 1.0f;
+
+    grads_.reserve(params_.size());
+    {
+        c10::cuda::OptionalCUDAGuard train_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
+        for (auto& p : params_) {
+            if (!p.grad().defined()) {
+                p.mutable_grad() = torch::zeros_like(p);
+            }
+            grads_.push_back(p.grad());
+        }
+    }
+
+    if (secondary_actor_critic.get() != nullptr && secondary_device.has_value()
+        && secondary_device->is_cuda() && *secondary_device != device_ && config_.mini_batch_size >= 4) {
+        dual_gpu_train_ = true;
+        sec_actor_critic_ = secondary_actor_critic;
+        sec_device_ = *secondary_device;
+
+        c10::cuda::OptionalCUDAGuard sec_guard(sec_device_);
+        for (const auto& info : sec_actor_critic_->parameter_layout()) {
+            sec_params_.push_back(info.tensor);
+        }
+        TORCH_CHECK(sec_params_.size() == params_.size(), "Secondary replica parameter count mismatch.");
+        int64_t total_numel = 0;
+        for (const auto& sp : sec_params_) {
+            total_numel += sp.numel();
+        }
+        const auto sec_opts = torch::TensorOptions().device(sec_device_).dtype(torch::kFloat32);
+        flat_sec_grads_ = torch::zeros({total_numel}, sec_opts);
+        flat_sec_params_ = torch::empty({total_numel}, sec_opts);
+        sec_grads_.reserve(sec_params_.size());
+        {
+            torch::NoGradGuard no_grad;
+            int64_t off = 0;
+            for (auto& sp : sec_params_) {
+                const int64_t n = sp.numel();
+                sp.mutable_grad() = flat_sec_grads_.narrow(0, off, n).view(sp.sizes());
+                sec_grads_.push_back(sp.grad());
+                off += n;
+            }
+        }
+
+        c10::cuda::OptionalCUDAGuard pri_guard(device_);
+        const auto pri_opts = torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+        flat_stage_grads_ = torch::empty({total_numel}, pri_opts);
+        flat_pri_params_ = torch::empty({total_numel}, pri_opts);
+        stage_grads_.reserve(params_.size());
+        {
+            torch::NoGradGuard no_grad;
+            int64_t off = 0;
+            for (const auto& p : params_) {
+                const int64_t n = p.numel();
+                stage_grads_.push_back(flat_stage_grads_.narrow(0, off, n).view(p.sizes()));
+                off += n;
+            }
+        }
+    }
+
+    if (verbose) {
+        const auto amp_str = preferred_amp_dtype(device_) == torch::kFloat16 ? "FP16 Tensor Cores"
+                           : preferred_amp_dtype(device_) == torch::kBFloat16 ? "BF16" : "FP32";
+        std::cout << "Model Parameters: " << shared_count + actor_count + critic_count
+                  << "\n | Shared: " << shared_count
+                  << "\n | Actor:  " << actor_count
+                  << "\n | Critic: " << critic_count
+                  << "\n | Precision: " << amp_str
+                  << (dual_gpu_train_ ? (" | Data-Parallel GPUs: " + device_.str() + " + " + sec_device_.str()) : "")
+                  << "\n";
+    }
 }
 
 void PPOTrainer::set_lr_scale(float scale) {
@@ -116,73 +176,98 @@ void PPOTrainer::graph_safe_clip_grad_norm(const std::vector<torch::Tensor>& gra
     torch::_foreach_mul_(grads, clip_coef);
 }
 
-void PPOTrainer::execute_minibatch_graph_logic() {
+void PPOTrainer::forward_backward_on(
+    ActorCritic& model, std::vector<torch::Tensor>& params, torch::Device dev,
+    const torch::Tensor& mb_obs, const torch::Tensor& mb_actions, const torch::Tensor& mb_masks,
+    const torch::Tensor& mb_old_log_probs, const torch::Tensor& mb_advantages, const torch::Tensor& mb_returns,
+    torch::Tensor& out_policy_loss, torch::Tensor& out_approx_kl, torch::Tensor& out_clip_fraction,
+    torch::Tensor& out_value_loss, torch::Tensor& out_entropy, torch::Tensor& out_normalized_entropy
+) {
     torch::Tensor loss;
     {
-        BFloat16AutocastGuard amp_guard;
+        AmpAutocastGuard amp_guard(dev);
 
-        auto [new_log_probs, entropy, new_values] = actor_critic_->evaluate_actions(
-            static_mb_obs_, static_mb_actions_, static_mb_action_masks_);
+        auto [new_log_probs, entropy, new_values] = model->evaluate_actions(mb_obs, mb_actions, mb_masks);
 
-        // Policy Loss
-        torch::Tensor log_ratio = new_log_probs - static_mb_old_log_probs_;
+        torch::Tensor log_ratio = new_log_probs - mb_old_log_probs;
         torch::Tensor ratio = log_ratio.exp();
 
-        // Policy-change diagnostics: how far the current policy has moved from the rollout policy on this minibatch.
-        // Approx KL uses the low-variance (ratio - 1) - log(ratio) estimator, which is always >= 0.
         torch::Tensor approx_kl = ((ratio - 1.0f) - log_ratio).mean();
         torch::Tensor clip_fraction = ((ratio - 1.0f).abs() > config_.clip_ratio).to(torch::kFloat32).mean();
 
-        torch::Tensor pg_loss1 = static_mb_advantages_ * ratio;
-        torch::Tensor pg_loss2 = static_mb_advantages_ * torch::clamp(ratio, 1.0f - config_.clip_ratio, 1.0f + config_.clip_ratio);
+        torch::Tensor pg_loss1 = mb_advantages * ratio;
+        torch::Tensor pg_loss2 = mb_advantages * torch::clamp(ratio, 1.0f - config_.clip_ratio, 1.0f + config_.clip_ratio);
         torch::Tensor policy_loss = -torch::min(pg_loss1, pg_loss2).mean();
 
-        // Value Loss.
-        torch::Tensor value_loss = torch::nn::functional::mse_loss(new_values.squeeze(-1), static_mb_returns_);
-
-        // Entropy Bonus.
+        torch::Tensor value_loss = torch::nn::functional::mse_loss(new_values.squeeze(-1), mb_returns);
         torch::Tensor entropy_loss = -entropy.mean() * config_.entropy_coef;
 
-        // Entropy as a fraction of its maximum, ln(valid actions), per sample. Unlike the raw entropy, it doesn't
-        // change with how many actions the masks allow. A sample with one valid action has zero entropy, so the
-        // clamp only avoids 0 / 0.
-        torch::Tensor num_valid = static_mb_action_masks_.sum(-1).to(torch::kFloat32).clamp_min(2.0f);
+        torch::Tensor num_valid = mb_masks.sum(-1).to(torch::kFloat32).clamp_min(2.0f);
         torch::Tensor normalized_entropy = (entropy.detach() / num_valid.log()).mean();
 
-        // Total Loss.
         loss = policy_loss + config_.value_coef * value_loss + entropy_loss;
 
-        // Accumulate metrics.
-        static_policy_loss_.copy_(policy_loss.detach());
-        static_approx_kl_.copy_(approx_kl.detach());
-        static_clip_fraction_.copy_(clip_fraction.detach());
-        static_value_loss_.copy_(value_loss.detach());
-        static_entropy_.copy_(entropy.mean().detach());
-        static_normalized_entropy_.copy_(normalized_entropy);
+        out_policy_loss.copy_(policy_loss.detach());
+        out_approx_kl.copy_(approx_kl.detach());
+        out_clip_fraction.copy_(clip_fraction.detach());
+        out_value_loss.copy_(value_loss.detach());
+        out_entropy.copy_(entropy.mean().detach());
+        out_normalized_entropy.copy_(normalized_entropy);
     }
 
-    // Optim.
-    for (auto& p : params_) {
-        p.mutable_grad().reset(); // zero_grad(set_to_none)
+    // Zero pre-allocated persistent grad buffers in place so graph addresses stay invariant.
+    for (auto& p : params) {
+        p.mutable_grad().zero_();
     }
-    loss.backward();
+    (loss * amp_loss_scale_).backward();
+}
 
-    // Gather grad handles once for clipping and the optimizer. Refills reserved capacity, no heap allocation.
-    grads_.clear();
-    for (const auto& p : params_) {
-        TORCH_CHECK(p.grad().defined(), "Every parameter must receive a gradient for the graph-safe optimizers.");
-        grads_.push_back(p.grad());
+void PPOTrainer::reduce_and_step_graph_logic() {
+    const float inv_scale = 1.0f / amp_loss_scale_;
+    if (dual_gpu_train_) {
+        const float total_mb = static_cast<float>(pri_mb_size_ + sec_mb_size_);
+        const float w0 = static_cast<float>(pri_mb_size_) / total_mb;
+        const float w1 = static_cast<float>(sec_mb_size_) / total_mb;
+        torch::_foreach_mul_(grads_, w0 * inv_scale);
+        torch::_foreach_add_(grads_, stage_grads_, w1 * inv_scale);
+    } else if (amp_loss_scale_ != 1.0f) {
+        torch::_foreach_mul_(grads_, inv_scale);
     }
 
     graph_safe_clip_grad_norm(grads_, config_.max_grad_norm);
     for (const auto& opt : optimizers_) {
         opt->step();
     }
+    if (dual_gpu_train_) {
+        torch::NoGradGuard no_grad;
+        int64_t off = 0;
+        for (const auto& p : params_) {
+            const int64_t n = p.numel();
+            flat_pri_params_.narrow(0, off, n).copy_(p.reshape({n}), true);
+            off += n;
+        }
+    }
+}
+
+void PPOTrainer::execute_minibatch_graph_logic() {
+    forward_backward_on(
+        actor_critic_, params_, device_,
+        static_mb_obs_, static_mb_actions_, static_mb_action_masks_,
+        static_mb_old_log_probs_, static_mb_advantages_, static_mb_returns_,
+        static_policy_loss_, static_approx_kl_, static_clip_fraction_,
+        static_value_loss_, static_entropy_, static_normalized_entropy_
+    );
+    if (!dual_gpu_train_) {
+        reduce_and_step_graph_logic();
+    }
 }
 
 std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffer& buffer) {
     c10::cuda::OptionalCUDAGuard train_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
     actor_critic_->train();
+    if (dual_gpu_train_) {
+        sec_actor_critic_->train();
+    }
 
     const torch::Device buf_dev = buffer.device();
     const bool offloaded = (buf_dev != device_);
@@ -220,6 +305,8 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
     torch::Tensor total_clip_fraction_tsr = torch::zeros({1}, torch::TensorOptions().device(device_));
 
     int updates = 0;
+    at::cuda::CUDAEvent step_done_0;
+    bool has_pending_step_event = false;
 
     // PPO Epoch loop.
     for (int epoch = 0; epoch < config_.epochs; ++epoch) {
@@ -231,20 +318,22 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
         for (int64_t start = 0; start < total_batch_size; start += config_.mini_batch_size) {
             const int64_t end = std::min(start + config_.mini_batch_size, total_batch_size);
             const torch::Tensor mb_inds = batch_indices_.slice(0, start, end);
+            const int64_t mb_size = mb_inds.size(0);
 
             if (!static_mb_obs_.defined()) {
                 const auto float_opts = torch::TensorOptions().device(device_).dtype(torch::kFloat32);
                 const auto int_opts = torch::TensorOptions().device(device_).dtype(torch::kInt64);
                 const auto bool_opts = torch::TensorOptions().device(device_).dtype(torch::kBool);
 
-                const int64_t mb_size = mb_inds.size(0);
+                sec_mb_size_ = dual_gpu_train_ ? (mb_size / 2) : 0;
+                pri_mb_size_ = mb_size - sec_mb_size_;
 
-                static_mb_obs_ = torch::empty({mb_size, b_obs.size(1)}, float_opts);
-                static_mb_actions_ = torch::empty({mb_size}, int_opts);
-                static_mb_action_masks_ = torch::empty({mb_size, b_action_masks.size(1)}, bool_opts);
-                static_mb_old_log_probs_ = torch::empty({mb_size}, float_opts);
-                static_mb_advantages_ = torch::empty({mb_size}, float_opts);
-                static_mb_returns_ = torch::empty({mb_size}, float_opts);
+                static_mb_obs_ = torch::empty({pri_mb_size_, b_obs.size(1)}, float_opts);
+                static_mb_actions_ = torch::empty({pri_mb_size_}, int_opts);
+                static_mb_action_masks_ = torch::empty({pri_mb_size_, b_action_masks.size(1)}, bool_opts);
+                static_mb_old_log_probs_ = torch::empty({pri_mb_size_}, float_opts);
+                static_mb_advantages_ = torch::empty({pri_mb_size_}, float_opts);
+                static_mb_returns_ = torch::empty({pri_mb_size_}, float_opts);
 
                 static_policy_loss_ = torch::zeros({1}, float_opts);
                 static_approx_kl_ = torch::zeros({1}, float_opts);
@@ -258,20 +347,104 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
                     const auto b_float_opts = torch::TensorOptions().device(buf_dev).dtype(torch::kFloat32);
                     const auto b_int_opts = torch::TensorOptions().device(buf_dev).dtype(torch::kInt64);
                     const auto b_bool_opts = torch::TensorOptions().device(buf_dev).dtype(torch::kBool);
-                    stage_mb_obs_ = torch::empty({mb_size, b_obs.size(1)}, b_float_opts);
-                    stage_mb_actions_ = torch::empty({mb_size}, b_int_opts);
-                    stage_mb_action_masks_ = torch::empty({mb_size, b_action_masks.size(1)}, b_bool_opts);
-                    stage_mb_old_log_probs_ = torch::empty({mb_size}, b_float_opts);
-                    stage_mb_advantages_ = torch::empty({mb_size}, b_float_opts);
-                    stage_mb_returns_ = torch::empty({mb_size}, b_float_opts);
+                    stage_mb_obs_ = torch::empty({pri_mb_size_, b_obs.size(1)}, b_float_opts);
+                    stage_mb_actions_ = torch::empty({pri_mb_size_}, b_int_opts);
+                    stage_mb_action_masks_ = torch::empty({pri_mb_size_, b_action_masks.size(1)}, b_bool_opts);
+                    stage_mb_old_log_probs_ = torch::empty({pri_mb_size_}, b_float_opts);
+                    stage_mb_advantages_ = torch::empty({pri_mb_size_}, b_float_opts);
+                    stage_mb_returns_ = torch::empty({pri_mb_size_}, b_float_opts);
+                }
+
+                if (dual_gpu_train_) {
+                    c10::cuda::OptionalCUDAGuard sec_guard(sec_device_);
+                    const auto s_float_opts = torch::TensorOptions().device(sec_device_).dtype(torch::kFloat32);
+                    const auto s_int_opts = torch::TensorOptions().device(sec_device_).dtype(torch::kInt64);
+                    const auto s_bool_opts = torch::TensorOptions().device(sec_device_).dtype(torch::kBool);
+
+                    sec_mb_obs_ = torch::empty({sec_mb_size_, b_obs.size(1)}, s_float_opts);
+                    sec_mb_actions_ = torch::empty({sec_mb_size_}, s_int_opts);
+                    sec_mb_action_masks_ = torch::empty({sec_mb_size_, b_action_masks.size(1)}, s_bool_opts);
+                    sec_mb_old_log_probs_ = torch::empty({sec_mb_size_}, s_float_opts);
+                    sec_mb_advantages_ = torch::empty({sec_mb_size_}, s_float_opts);
+                    sec_mb_returns_ = torch::empty({sec_mb_size_}, s_float_opts);
+
+                    sec_policy_loss_ = torch::zeros({1}, s_float_opts);
+                    sec_approx_kl_ = torch::zeros({1}, s_float_opts);
+                    sec_clip_fraction_ = torch::zeros({1}, s_float_opts);
+                    sec_value_loss_ = torch::zeros({1}, s_float_opts);
+                    sec_entropy_ = torch::zeros({1}, s_float_opts);
+                    sec_normalized_entropy_ = torch::zeros({1}, s_float_opts);
                 }
             }
 
-            TORCH_CHECK(mb_inds.size(0) == static_mb_obs_.size(0), "A minibatch has ", mb_inds.size(0),
-                        " rows, but the captured training graph uses ", static_mb_obs_.size(0),
+            TORCH_CHECK(mb_size == pri_mb_size_ + sec_mb_size_, "A minibatch has ", mb_size,
+                        " rows, but the captured training graph uses ", pri_mb_size_ + sec_mb_size_,
                         ". The steps per update must divide evenly by mini_batch_size.");
 
-            if (offloaded) {
+            if (dual_gpu_train_) {
+                at::cuda::CUDAEvent weights_ready_0;
+                if (!has_pending_step_event) {
+                    torch::NoGradGuard no_grad;
+                    int64_t off = 0;
+                    for (const auto& p : params_) {
+                        const int64_t n = p.numel();
+                        flat_pri_params_.narrow(0, off, n).copy_(p.reshape({n}), true);
+                        off += n;
+                    }
+                    weights_ready_0.record(at::cuda::getCurrentCUDAStream(device_.index()));
+                }
+
+                at::cuda::CUDAEvent inputs_ready_1;
+                {
+                    c10::cuda::OptionalCUDAGuard sec_guard(sec_device_);
+                    const auto sec_stream = at::cuda::getCurrentCUDAStream(sec_device_.index());
+                    if (has_pending_step_event) {
+                        step_done_0.block(sec_stream);
+                    } else {
+                        weights_ready_0.block(sec_stream);
+                    }
+
+                    // Single contiguous cross-GPU param copy + unpack on cuda:1, plus local minibatch slicing.
+                    {
+                        torch::NoGradGuard no_grad;
+                        flat_sec_params_.copy_(flat_pri_params_, /*non_blocking=*/true);
+                        int64_t off = 0;
+                        for (auto& sp : sec_params_) {
+                            const int64_t n = sp.numel();
+                            sp.copy_(flat_sec_params_.narrow(0, off, n).view(sp.sizes()), true);
+                            off += n;
+                        }
+                    }
+
+                    const torch::Tensor pri_inds = mb_inds.slice(0, 0, pri_mb_size_);
+                    const torch::Tensor sec_inds = mb_inds.slice(0, pri_mb_size_, mb_size);
+
+                    torch::index_select_out(stage_mb_obs_, b_obs, 0, pri_inds);
+                    torch::index_select_out(stage_mb_actions_, b_actions, 0, pri_inds);
+                    torch::index_select_out(stage_mb_action_masks_, b_action_masks, 0, pri_inds);
+                    torch::index_select_out(stage_mb_old_log_probs_, b_log_probs, 0, pri_inds);
+                    torch::index_select_out(stage_mb_advantages_, b_advantages, 0, pri_inds);
+                    torch::index_select_out(stage_mb_returns_, b_returns, 0, pri_inds);
+
+                    torch::index_select_out(sec_mb_obs_, b_obs, 0, sec_inds);
+                    torch::index_select_out(sec_mb_actions_, b_actions, 0, sec_inds);
+                    torch::index_select_out(sec_mb_action_masks_, b_action_masks, 0, sec_inds);
+                    torch::index_select_out(sec_mb_old_log_probs_, b_log_probs, 0, sec_inds);
+                    torch::index_select_out(sec_mb_advantages_, b_advantages, 0, sec_inds);
+                    torch::index_select_out(sec_mb_returns_, b_returns, 0, sec_inds);
+
+                    inputs_ready_1.record(sec_stream);
+                }
+
+                // Wait on cuda:1 slice before copying primary slice onto cuda:0.
+                inputs_ready_1.block(at::cuda::getCurrentCUDAStream(device_.index()));
+                static_mb_obs_.copy_(stage_mb_obs_, true);
+                static_mb_actions_.copy_(stage_mb_actions_, true);
+                static_mb_action_masks_.copy_(stage_mb_action_masks_, true);
+                static_mb_old_log_probs_.copy_(stage_mb_old_log_probs_, true);
+                static_mb_advantages_.copy_(stage_mb_advantages_, true);
+                static_mb_returns_.copy_(stage_mb_returns_, true);
+            } else if (offloaded) {
                 {
                     c10::cuda::OptionalCUDAGuard buf_guard(buf_dev.is_cuda() ? std::optional<c10::Device>(buf_dev) : std::nullopt);
                     torch::index_select_out(stage_mb_obs_, b_obs, 0, mb_inds);
@@ -297,19 +470,7 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
             }
 
             if (!graph_captured_) {
-
-                // Graph capture has to happen on a private stream.
-                at::cuda::CUDAStream capture_stream = at::cuda::getStreamFromPool();
-
-                // The capture stream must wait for the minibatch gathers queued on the current stream.
-                {
-                    at::cuda::CUDAEvent inputs_ready;
-                    inputs_ready.record(at::cuda::getCurrentCUDAStream());
-                    inputs_ready.block(capture_stream);
-                }
-                at::cuda::CUDAStreamGuard stream_guard(capture_stream);
-
-                // Back up all training state (weights + optimizer state) so warmup passes leave no trace.
+                // Save weights & optimizer state so warmup and graph capture leave zero drift.
                 std::vector<torch::Tensor> train_state = params_;
                 for (const auto& [key, tensor] : optimizer_state()) {
                     train_state.push_back(tensor);
@@ -322,44 +483,158 @@ std::unordered_map<std::string, float> PPOTrainer::train_step(const RolloutBuffe
                     }
                 }
 
-                // Warmup for graph capture.
-                // Extra optim passes can/will hurt the model.
-                for (int i = 0; i < 3; i++) {
+                // Capture primary forward+backward graph (or combined single-GPU graph).
+                {
+                    at::cuda::CUDAStream capture_stream = at::cuda::getStreamFromPool();
+                    at::cuda::CUDAEvent inputs_ready;
+                    inputs_ready.record(at::cuda::getCurrentCUDAStream(device_.index()));
+                    inputs_ready.block(capture_stream);
+
+                    at::cuda::CUDAStreamGuard stream_guard(capture_stream);
+                    for (int i = 0; i < 3; i++) {
+                        execute_minibatch_graph_logic();
+                    }
+                    capture_stream.synchronize();
+                    c10::cuda::CUDACachingAllocator::emptyCache();
+
+                    graph_.capture_begin();
                     execute_minibatch_graph_logic();
+                    graph_.capture_end();
+                    capture_stream.synchronize();
                 }
-                
-                capture_stream.synchronize();
 
-                // The capture can't use memory cached outside its own pool (e.g. the warmup's activations), so free it.
-                c10::cuda::CUDACachingAllocator::emptyCache();
+                if (dual_gpu_train_) {
+                    // Capture secondary GPU forward+backward graph on sec_device_.
+                    {
+                        c10::cuda::OptionalCUDAGuard sec_guard(sec_device_);
+                        at::cuda::CUDAStream capture_stream_1 = at::cuda::getStreamFromPool();
+                        at::cuda::CUDAEvent sec_ready;
+                        sec_ready.record(at::cuda::getCurrentCUDAStream(sec_device_.index()));
+                        sec_ready.block(capture_stream_1);
 
-                // Capture the graph.
-                graph_.capture_begin();
-                execute_minibatch_graph_logic();
-                graph_.capture_end();
+                        at::cuda::CUDAStreamGuard stream_guard_1(capture_stream_1);
+                        for (int i = 0; i < 3; i++) {
+                            forward_backward_on(
+                                sec_actor_critic_, sec_params_, sec_device_,
+                                sec_mb_obs_, sec_mb_actions_, sec_mb_action_masks_,
+                                sec_mb_old_log_probs_, sec_mb_advantages_, sec_mb_returns_,
+                                sec_policy_loss_, sec_approx_kl_, sec_clip_fraction_,
+                                sec_value_loss_, sec_entropy_, sec_normalized_entropy_
+                            );
+                        }
+                        capture_stream_1.synchronize();
+                        c10::cuda::CUDACachingAllocator::emptyCache();
 
-                graph_captured_ = true;
-                
-                // Restore backup.
+                        sec_graph_.capture_begin();
+                        forward_backward_on(
+                            sec_actor_critic_, sec_params_, sec_device_,
+                            sec_mb_obs_, sec_mb_actions_, sec_mb_action_masks_,
+                            sec_mb_old_log_probs_, sec_mb_advantages_, sec_mb_returns_,
+                            sec_policy_loss_, sec_approx_kl_, sec_clip_fraction_,
+                            sec_value_loss_, sec_entropy_, sec_normalized_entropy_
+                        );
+                        sec_graph_.capture_end();
+                        capture_stream_1.synchronize();
+                    }
+
+                    // Capture optimizer reduction+step graph on device_.
+                    {
+                        torch::NoGradGuard no_grad;
+                        flat_stage_grads_.copy_(flat_sec_grads_, false);
+                    }
+                    at::cuda::CUDAStream step_stream = at::cuda::getStreamFromPool();
+                    at::cuda::CUDAEvent step_ready;
+                    step_ready.record(at::cuda::getCurrentCUDAStream(device_.index()));
+                    step_ready.block(step_stream);
+
+                    at::cuda::CUDAStreamGuard step_guard(step_stream);
+                    for (int i = 0; i < 3; i++) {
+                        reduce_and_step_graph_logic();
+                    }
+                    step_stream.synchronize();
+                    c10::cuda::CUDACachingAllocator::emptyCache();
+
+                    step_graph_.capture_begin();
+                    reduce_and_step_graph_logic();
+                    step_graph_.capture_end();
+                    step_stream.synchronize();
+                }
+
+                // Restore backup state and sync to replica before starting live updates.
                 {
                     torch::NoGradGuard no_grad;
                     for (size_t i = 0; i < train_state.size(); ++i) {
                         train_state[i].copy_(backups[i]);
                     }
+                    torch::_foreach_zero_(grads_);
+                    if (dual_gpu_train_) {
+                        int64_t off = 0;
+                        for (const auto& p : params_) {
+                            const int64_t n = p.numel();
+                            flat_pri_params_.narrow(0, off, n).copy_(p.reshape({n}), false);
+                            off += n;
+                        }
+                        at::cuda::getCurrentCUDAStream(device_.index()).synchronize();
+
+                        c10::cuda::OptionalCUDAGuard sec_guard(sec_device_);
+                        flat_sec_grads_.zero_();
+                        flat_sec_params_.copy_(flat_pri_params_, false);
+                        off = 0;
+                        for (auto& sp : sec_params_) {
+                            const int64_t n = sp.numel();
+                            sp.copy_(flat_sec_params_.narrow(0, off, n).view(sp.sizes()), false);
+                            off += n;
+                        }
+                    }
+                }
+                at::cuda::getCurrentCUDAStream(device_.index()).synchronize();
+                if (dual_gpu_train_) {
+                    c10::cuda::OptionalCUDAGuard sec_guard(sec_device_);
+                    at::cuda::getCurrentCUDAStream(sec_device_.index()).synchronize();
+                }
+                graph_captured_ = true;
+            }
+
+            if (dual_gpu_train_) {
+                // Launch GPU 0 and GPU 1 forward+backward graphs simultaneously.
+                graph_.replay();
+                at::cuda::CUDAEvent sec_done;
+                {
+                    c10::cuda::OptionalCUDAGuard sec_guard(sec_device_);
+                    sec_graph_.replay();
+                    sec_done.record(at::cuda::getCurrentCUDAStream(sec_device_.index()));
                 }
 
-                // Last sync to ensure the state is restored.
-                capture_stream.synchronize();
-            }
-            
-            graph_.replay();
+                const auto pri_stream = at::cuda::getCurrentCUDAStream(device_.index());
+                sec_done.block(pri_stream);
+                {
+                    torch::NoGradGuard no_grad;
+                    flat_stage_grads_.copy_(flat_sec_grads_, /*non_blocking=*/true);
+                }
+                step_graph_.replay();
 
-            total_policy_loss_tsr += static_policy_loss_;
-            total_value_loss_tsr += static_value_loss_;
-            total_entropy_tsr += static_entropy_;
-            total_normalized_entropy_tsr += static_normalized_entropy_;
-            total_approx_kl_tsr += static_approx_kl_;
-            total_clip_fraction_tsr += static_clip_fraction_;
+                const float total_mb = static_cast<float>(mb_size);
+                const float w0 = static_cast<float>(pri_mb_size_) / total_mb;
+                const float w1 = static_cast<float>(sec_mb_size_) / total_mb;
+                total_policy_loss_tsr += w0 * static_policy_loss_ + w1 * sec_policy_loss_.to(device_, true);
+                total_value_loss_tsr += w0 * static_value_loss_ + w1 * sec_value_loss_.to(device_, true);
+                total_entropy_tsr += w0 * static_entropy_ + w1 * sec_entropy_.to(device_, true);
+                total_normalized_entropy_tsr += w0 * static_normalized_entropy_ + w1 * sec_normalized_entropy_.to(device_, true);
+                total_approx_kl_tsr += w0 * static_approx_kl_ + w1 * sec_approx_kl_.to(device_, true);
+                total_clip_fraction_tsr += w0 * static_clip_fraction_ + w1 * sec_clip_fraction_.to(device_, true);
+
+                step_done_0.record(pri_stream);
+                has_pending_step_event = true;
+            } else {
+                graph_.replay();
+
+                total_policy_loss_tsr += static_policy_loss_;
+                total_value_loss_tsr += static_value_loss_;
+                total_entropy_tsr += static_entropy_;
+                total_normalized_entropy_tsr += static_normalized_entropy_;
+                total_approx_kl_tsr += static_approx_kl_;
+                total_clip_fraction_tsr += static_clip_fraction_;
+            }
 
             updates++;
         }

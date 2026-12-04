@@ -26,7 +26,8 @@ constexpr int64_t TCERN_FIXED_DIM = TCERN_BALL_TOTAL_DIM + TCERN_PADS_DIM + TCER
 
 // Applies negative penalty to invalid actions to make their softmax probs near zero.
 // NOTE: action_masks is of float type during rollout so the cast is necessary.
-torch::Tensor mask_logits(const torch::Tensor& logits, const torch::Tensor& action_masks) {
+torch::Tensor mask_logits(torch::Tensor logits, const torch::Tensor& action_masks) {
+    logits = logits.to(torch::kFloat32);
     return torch::where(
         action_masks.to(torch::kBool),
         logits,
@@ -73,28 +74,31 @@ struct AutocastOffGuard {
  * @param x The tensor to pass through the block.
  * @return The result of the pass, what this block outputs.
  */
-torch::Tensor run_linear_bf16_safe(torch::nn::Linear& linear, const torch::Tensor& x) {
+torch::Tensor run_linear_amp_safe(torch::nn::Linear& linear, const torch::Tensor& x) {
     const bool autocast_enabled = at::autocast::is_autocast_enabled(torch::kCUDA);
     if (autocast_enabled && x.is_cuda() && linear->weight.size(1) % 2 != 0) {
+        const auto amp_dtype = at::autocast::get_autocast_dtype(torch::kCUDA);
         const int64_t pad = 8 - linear->weight.size(1) % 8;
+        const torch::Tensor bias = linear->bias.defined() ? linear->bias.to(amp_dtype) : torch::Tensor();
         return torch::nn::functional::linear(
-            torch::constant_pad_nd(x.to(torch::kBFloat16), {0, pad}),
-            torch::constant_pad_nd(linear->weight, {0, pad}),
-            linear->bias
+            torch::constant_pad_nd(x.to(amp_dtype), {0, pad}),
+            torch::constant_pad_nd(linear->weight.to(amp_dtype), {0, pad}),
+            bias
         );
     }
     return linear->forward(x);
 }
 
-torch::Tensor run_layernorm_bf16_safe(torch::nn::LayerNorm& ln, const torch::Tensor& x) {
+torch::Tensor run_layernorm_amp_safe(torch::nn::LayerNorm& ln, const torch::Tensor& x) {
     const bool autocast_enabled = at::autocast::is_autocast_enabled(torch::kCUDA);
-    if (autocast_enabled && x.scalar_type() == torch::kBFloat16) {
+    const auto st = x.scalar_type();
+    if (autocast_enabled && (st == torch::kBFloat16 || st == torch::kFloat16)) {
         AutocastOffGuard temp_disable_autocast_guard;
         return torch::layer_norm(
             x,
             ln->options.normalized_shape(),
-            ln->weight.to(torch::kBFloat16),
-            ln->bias.to(torch::kBFloat16),
+            ln->weight.to(st),
+            ln->bias.to(st),
             ln->options.eps()
         );
     }
@@ -107,10 +111,10 @@ torch::Tensor run_block(torch::nn::Sequential& seq, torch::Tensor x) {
         auto linear = std::dynamic_pointer_cast<torch::nn::LinearImpl>(layer.ptr());
         if (linear) {
             torch::nn::Linear linear_mod(linear);
-            x = run_linear_bf16_safe(linear_mod, x);
+            x = run_linear_amp_safe(linear_mod, x);
         } else if (ln) {
             torch::nn::LayerNorm ln_mod(ln);
-            x = run_layernorm_bf16_safe(ln_mod, x);
+            x = run_layernorm_amp_safe(ln_mod, x);
         } else {
             x = layer.forward(x);
         }
@@ -180,7 +184,7 @@ NormLinearSiLUImpl::NormLinearSiLUImpl(int64_t in_features, int64_t out_features
 }
 
 torch::Tensor NormLinearSiLUImpl::forward(torch::Tensor x) {
-    return torch::silu(run_layernorm_bf16_safe(norm, run_linear_bf16_safe(linear, x)));
+    return torch::silu(run_layernorm_amp_safe(norm, run_linear_amp_safe(linear, x)));
 }
 
 PreLNSwiGLUBlockImpl::PreLNSwiGLUBlockImpl(int64_t dim, int64_t hidden_dim, double out_scale) {
@@ -195,7 +199,7 @@ PreLNSwiGLUBlockImpl::PreLNSwiGLUBlockImpl(int64_t dim, int64_t hidden_dim, doub
 }
 
 torch::Tensor PreLNSwiGLUBlockImpl::forward(torch::Tensor x) {
-    const torch::Tensor h = run_layernorm_bf16_safe(norm, x);
+    const torch::Tensor h = run_layernorm_amp_safe(norm, x);
     return x + w3->forward(torch::silu(w1->forward(h)) * w2->forward(h));
 }
 
@@ -221,8 +225,8 @@ torch::Tensor CrossAttnBlockImpl::forward(torch::Tensor q_in, torch::Tensor kv_t
     const int64_t batch = q_in.size(0);
     const int64_t num_kv = kv_tokens.size(1);
 
-    const torch::Tensor qn = run_layernorm_bf16_safe(q_norm, q_in);
-    const torch::Tensor kvn = run_layernorm_bf16_safe(kv_norm, kv_tokens);
+    const torch::Tensor qn = run_layernorm_amp_safe(q_norm, q_in);
+    const torch::Tensor kvn = run_layernorm_amp_safe(kv_norm, kv_tokens);
 
     const torch::Tensor q = q_proj->forward(qn).view({batch, 1, num_heads_, head_dim_}).transpose(1, 2);
     const torch::Tensor k = k_proj->forward(kvn).view({batch, num_kv, num_heads_, head_dim_}).transpose(1, 2);
@@ -484,7 +488,7 @@ torch::Tensor ActorCriticImpl::forward_tcern_actor(torch::Tensor shared_features
     for (auto& blk : *actor_res_blocks_) {
         x = blk->as<PreLNSwiGLUBlockImpl>()->forward(x);
     }
-    return run_layernorm_bf16_safe(actor_final_norm_, x);
+    return run_layernorm_amp_safe(actor_final_norm_, x);
 }
 
 torch::Tensor ActorCriticImpl::forward_tcern_critic(torch::Tensor shared_features) {
@@ -492,7 +496,7 @@ torch::Tensor ActorCriticImpl::forward_tcern_critic(torch::Tensor shared_feature
     for (auto& blk : *critic_res_blocks_) {
         x = blk->as<PreLNSwiGLUBlockImpl>()->forward(x);
     }
-    return run_layernorm_bf16_safe(critic_final_norm_, x);
+    return run_layernorm_amp_safe(critic_final_norm_, x);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> ActorCriticImpl::forward(torch::Tensor obs) {
@@ -562,6 +566,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ActorCriticImpl::get_act
     torch::NoGradGuard no_grad;
 
     auto [logits, values] = forward(obs);
+    logits = logits.to(torch::kFloat32);
+    values = values.to(torch::kFloat32);
 
     torch::Tensor masked_logits = mask_logits(logits, action_masks);
     torch::Tensor actions = sample_masked(masked_logits);
@@ -587,6 +593,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ActorCriticImpl::evaluat
     torch::Tensor action_masks
 ) {
     auto [logits, values] = forward(obs);
+    logits = logits.to(torch::kFloat32);
+    values = values.to(torch::kFloat32);
 
     // NOTE: action_masks is of bool type here so the cast is not needed.
     torch::Tensor masked_logits = torch::where(
