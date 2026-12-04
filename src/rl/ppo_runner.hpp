@@ -298,6 +298,7 @@ private:
     RunnerConfig config_;
     torch::Device device_;
     torch::Device offload_device_;
+    torch::Device buffer_device_;
     env::EpisodeLimits episode_limits_; // The config's episode limits in physics ticks.
 
     std::unique_ptr<env::VecEnv> vec_env_;
@@ -314,6 +315,7 @@ private:
     torch::Tensor actions_cpu_;
     torch::Tensor step_obs_gpu_;
     torch::Tensor step_masks_gpu_;
+    torch::Tensor step_masks_bool_gpu_;
     torch::Tensor step_rewards_gpu_;
     torch::Tensor step_term_gpu_;
     torch::Tensor step_trunc_gpu_;
@@ -332,6 +334,8 @@ private:
 
     // Past learner versions the opponent slots are loaded from. Null when PFSP is disabled.
     std::unique_ptr<OpponentPool> opponent_pool_;
+    std::vector<int64_t> loaded_slot_steps_;
+    bool unified_opp_{false};
     int64_t next_snapshot_step_{0};
     torch::Tensor opp_obs_gpu_;
     torch::Tensor opp_masks_gpu_;
@@ -361,6 +365,7 @@ private:
         torch::Tensor actions_cpu;
         torch::Tensor obs_gpu;
         torch::Tensor masks_gpu;
+        torch::Tensor masks_bool_gpu;
         torch::Tensor rewards_gpu;
         torch::Tensor term_gpu;
         torch::Tensor trunc_gpu;
@@ -376,6 +381,13 @@ private:
         };
         std::vector<OpponentRows> opponents; // One per opponent slot.
 
+        // Contiguous union of all opponent rows in this group for single-graph batched PFSP when slots share weights.
+        torch::Tensor all_opp_obs_src;
+        torch::Tensor all_opp_masks_src;
+        torch::Tensor all_opp_obs_gpu;
+        torch::Tensor all_opp_masks_gpu;
+        torch::Tensor all_opp_actions_cpu;
+
         // Inference graph and its outputs (learner on `device_`).
         at::cuda::CUDAGraph graph;
         bool captured = false;
@@ -383,9 +395,11 @@ private:
         torch::Tensor log_probs_gpu;
         torch::Tensor values_gpu;
 
-        // PFSP opponent inference graph (runs on `offload_device_` concurrently with `graph`).
+        // PFSP opponent inference graphs (runs on `offload_device_` concurrently with `graph`).
         at::cuda::CUDAGraph opp_graph;
+        at::cuda::CUDAGraph unified_opp_graph;
         bool opp_captured = false;
+        bool unified_opp_captured = false;
         bool has_opponents = false;
 
         // Optional staging tensors on `offload_device_` when RolloutBuffer is on a second GPU.
@@ -555,6 +569,7 @@ private:
      */
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> inference_graph_logic(RolloutGroup& group);
     void opponent_inference_graph_logic(RolloutGroup& group);
+    void unified_opponent_inference_graph_logic(RolloutGroup& group);
 
     /**
      * @brief Samples actions for a group's current obs by replaying its inference graph, capturing it on first use.

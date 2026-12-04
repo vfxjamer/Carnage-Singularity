@@ -138,7 +138,7 @@ PPORunner::PPORunner(const RunnerConfig& config) : PPORunner(config, false) {}
 
 PPORunner::PPORunner(const RunnerConfig& config, bool benchmark_child)
     : config_(config), device_(torch::cuda::is_available() ? torch::Device(torch::kCUDA, 0) : torch::Device(torch::kCPU)),
-      offload_device_(device_), benchmark_child_(benchmark_child) {
+      offload_device_(device_), buffer_device_(device_), benchmark_child_(benchmark_child) {
     // Training runs at full speed even while another window is in front, and the main thread isn't held up by the
     // workers it wakes.
     platform::reduce_power_throttling();
@@ -151,7 +151,7 @@ PPORunner::PPORunner(const RunnerConfig& config, bool benchmark_child)
         if (!benchmark_child_) {
             std::cout << "CUDA detected. Running learner on " << device_;
             if (offload_device_ != device_) {
-                std::cout << " + data-parallel training & RolloutBuffer/PFSP offload on " << offload_device_;
+                std::cout << " + data-parallel training & PFSP offload on " << offload_device_;
             }
             std::cout << ".\n";
         }
@@ -445,6 +445,7 @@ void PPORunner::setup_dimensions_and_buffers() {
     }
     if (!opponent_slots_.empty()) {
         opponent_pool_ = std::make_unique<OpponentPool>(config_.pfsp_cfg, model_config());
+        loaded_slot_steps_.assign(opponent_slots_.size(), -2);
     }
 
     // Setup gauntlet for evaluation.
@@ -454,7 +455,7 @@ void PPORunner::setup_dimensions_and_buffers() {
     }
 
     buffer_ = std::make_unique<RolloutBuffer>(
-        buffer_size_, learner_agents_, obs_size_, action_space_size, offload_device_
+        buffer_size_, learner_agents_, obs_size_, action_space_size, buffer_device_
     );
 
     // Actions cover every row, since VecEnv reads each agent's action from its row.
@@ -464,13 +465,16 @@ void PPORunner::setup_dimensions_and_buffers() {
     actions_cpu_ = torch::empty({t_agents}, cpu_int_opts);
 
     const auto float_opts = torch::TensorOptions().dtype(torch::kFloat32).device(device_);
+    const auto bool_opts = torch::TensorOptions().dtype(torch::kBool).device(device_);
+    const auto buf_float_opts = torch::TensorOptions().dtype(torch::kFloat32).device(buffer_device_);
     const auto offload_float_opts = torch::TensorOptions().dtype(torch::kFloat32).device(offload_device_);
     step_obs_gpu_ = torch::empty({l_agents, static_cast<int64_t>(obs_size_)}, float_opts);
     step_masks_gpu_ = torch::empty({l_agents, static_cast<int64_t>(action_space_size)}, float_opts);
-    step_rewards_gpu_ = torch::empty({l_agents}, offload_float_opts);
-    step_term_gpu_ = torch::empty({l_agents}, offload_float_opts);
-    step_trunc_gpu_ = torch::empty({l_agents}, offload_float_opts);
-    step_dones_gpu_ = torch::empty({l_agents}, offload_float_opts);
+    step_masks_bool_gpu_ = torch::empty({l_agents, static_cast<int64_t>(action_space_size)}, bool_opts);
+    step_rewards_gpu_ = torch::empty({l_agents}, buf_float_opts);
+    step_term_gpu_ = torch::empty({l_agents}, buf_float_opts);
+    step_trunc_gpu_ = torch::empty({l_agents}, buf_float_opts);
+    step_dones_gpu_ = torch::empty({l_agents}, buf_float_opts);
 
     const int64_t o_agents = t_agents - l_agents;
     opp_obs_gpu_ = torch::empty({o_agents, static_cast<int64_t>(obs_size_)}, offload_float_opts);
@@ -491,16 +495,28 @@ void PPORunner::setup_rollout_groups(const torch::Tensor& obs, const torch::Tens
         group->actions_cpu = actions_cpu_.narrow(0, begin, count);
         group->obs_gpu = step_obs_gpu_.narrow(0, begin, count);
         group->masks_gpu = step_masks_gpu_.narrow(0, begin, count);
+        group->masks_bool_gpu = step_masks_bool_gpu_.narrow(0, begin, count);
         group->rewards_gpu = step_rewards_gpu_.narrow(0, begin, count);
         group->term_gpu = step_term_gpu_.narrow(0, begin, count);
         group->trunc_gpu = step_trunc_gpu_.narrow(0, begin, count);
         group->dones_gpu = step_dones_gpu_.narrow(0, begin, count);
-        group->buffer_step_gpu = torch::zeros({1}, torch::TensorOptions().dtype(torch::kInt64).device(offload_device_));
+        group->buffer_step_gpu = torch::zeros({1}, torch::TensorOptions().dtype(torch::kInt64).device(buffer_device_));
 
+        int64_t group_opp_begin = -1;
+        int64_t group_opp_end = -1;
         for (const env::RowRange& rows : env_group.opponent_slots) {
             const auto opp_begin = static_cast<int64_t>(rows.begin);
             const auto opp_count = static_cast<int64_t>(rows.count);
-            if (opp_count > 0) group->has_opponents = true;
+            if (opp_count > 0) {
+                group->has_opponents = true;
+                if (group_opp_begin < 0) {
+                    group_opp_begin = opp_begin;
+                    group_opp_end = opp_begin + opp_count;
+                } else {
+                    TORCH_CHECK(opp_begin == group_opp_end, "Expected contiguous opponent rows within EnvGroup.");
+                    group_opp_end += opp_count;
+                }
+            }
             const int64_t staging_begin = opp_begin - static_cast<int64_t>(learner_agents_);
             group->opponents.push_back({
                 obs.narrow(0, opp_begin, opp_count),
@@ -509,6 +525,15 @@ void PPORunner::setup_rollout_groups(const torch::Tensor& obs, const torch::Tens
                 opp_masks_gpu_.narrow(0, staging_begin, opp_count),
                 actions_cpu_.narrow(0, opp_begin, opp_count)
             });
+        }
+        if (group->has_opponents) {
+            const int64_t opp_total = group_opp_end - group_opp_begin;
+            const int64_t all_staging_begin = group_opp_begin - static_cast<int64_t>(learner_agents_);
+            group->all_opp_obs_src = obs.narrow(0, group_opp_begin, opp_total);
+            group->all_opp_masks_src = masks.narrow(0, group_opp_begin, opp_total);
+            group->all_opp_obs_gpu = opp_obs_gpu_.narrow(0, all_staging_begin, opp_total);
+            group->all_opp_masks_gpu = opp_masks_gpu_.narrow(0, all_staging_begin, opp_total);
+            group->all_opp_actions_cpu = actions_cpu_.narrow(0, group_opp_begin, opp_total);
         }
 
         rollout_groups_.push_back(std::move(group));
@@ -535,17 +560,26 @@ void PPORunner::load_opponent_slot(size_t slot, const std::vector<torch::Tensor>
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> PPORunner::inference_graph_logic(RolloutGroup& group) {
     group.obs_gpu.copy_(group.obs_src, true);
     group.masks_gpu.copy_(group.masks_src, true);
+    group.masks_bool_gpu.copy_(group.masks_gpu, true);
 
     torch::Tensor actions, log_probs, values;
     {
         AmpAutocastGuard amp_guard(device_);
-        std::tie(actions, log_probs, values) = actor_critic_->get_action_and_value(group.obs_gpu, group.masks_gpu);
+        std::tie(actions, log_probs, values) = actor_critic_->get_action_and_value(group.obs_gpu, group.masks_bool_gpu);
     }
 
     // Non-blocking, since synchronizing isn't allowed during capture. `infer_group` syncs after replay.
     group.actions_cpu.copy_(actions.to(torch::kInt32), true);
 
     return { actions, log_probs, values.squeeze(-1) };
+}
+
+void PPORunner::unified_opponent_inference_graph_logic(RolloutGroup& group) {
+    AmpAutocastGuard amp_guard(offload_device_);
+    group.all_opp_obs_gpu.copy_(group.all_opp_obs_src, true);
+    group.all_opp_masks_gpu.copy_(group.all_opp_masks_src, true);
+    const torch::Tensor opp_actions = opponent_slots_[0]->sample_action(group.all_opp_obs_gpu, group.all_opp_masks_gpu);
+    group.all_opp_actions_cpu.copy_(opp_actions.to(torch::kInt32), true);
 }
 
 void PPORunner::opponent_inference_graph_logic(RolloutGroup& group) {
@@ -598,27 +632,51 @@ void PPORunner::infer_group(RolloutGroup& group, const torch::Tensor& obs, const
         group.captured = true;
     }
 
-    if (group.has_opponents && !group.opp_captured) {
+    if (group.has_opponents) {
         c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
-        at::cuda::CUDAStream opp_capture_stream = at::cuda::getStreamFromPool();
-        {
-            at::cuda::CUDAEvent ready;
-            ready.record(at::cuda::getCurrentCUDAStream());
-            ready.block(opp_capture_stream);
-        }
-        {
-            at::cuda::CUDAStreamGuard stream_guard(opp_capture_stream);
-            for (int i = 0; i < 3; i++) {
-                opponent_inference_graph_logic(group);
-            }
-            opp_capture_stream.synchronize();
+        if (unified_opp_) {
+            if (!group.unified_opp_captured) {
+                at::cuda::CUDAStream opp_capture_stream = at::cuda::getStreamFromPool();
+                {
+                    at::cuda::CUDAEvent ready;
+                    ready.record(at::cuda::getCurrentCUDAStream());
+                    ready.block(opp_capture_stream);
+                }
+                {
+                    at::cuda::CUDAStreamGuard stream_guard(opp_capture_stream);
+                    for (int i = 0; i < 3; i++) {
+                        unified_opponent_inference_graph_logic(group);
+                    }
+                    opp_capture_stream.synchronize();
 
-            c10::cuda::CUDACachingAllocator::emptyCache();
-            group.opp_graph.capture_begin();
-            opponent_inference_graph_logic(group);
-            group.opp_graph.capture_end();
+                    c10::cuda::CUDACachingAllocator::emptyCache();
+                    group.unified_opp_graph.capture_begin();
+                    unified_opponent_inference_graph_logic(group);
+                    group.unified_opp_graph.capture_end();
+                }
+                group.unified_opp_captured = true;
+            }
+        } else if (!group.opp_captured) {
+            at::cuda::CUDAStream opp_capture_stream = at::cuda::getStreamFromPool();
+            {
+                at::cuda::CUDAEvent ready;
+                ready.record(at::cuda::getCurrentCUDAStream());
+                ready.block(opp_capture_stream);
+            }
+            {
+                at::cuda::CUDAStreamGuard stream_guard(opp_capture_stream);
+                for (int i = 0; i < 3; i++) {
+                    opponent_inference_graph_logic(group);
+                }
+                opp_capture_stream.synchronize();
+
+                c10::cuda::CUDACachingAllocator::emptyCache();
+                group.opp_graph.capture_begin();
+                opponent_inference_graph_logic(group);
+                group.opp_graph.capture_end();
+            }
+            group.opp_captured = true;
         }
-        group.opp_captured = true;
     }
 
     // The graph baked in the source rows' addresses.
@@ -631,7 +689,11 @@ void PPORunner::infer_group(RolloutGroup& group, const torch::Tensor& obs, const
     }
     if (group.has_opponents) {
         c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
-        group.opp_graph.replay();
+        if (unified_opp_) {
+            group.unified_opp_graph.replay();
+        } else {
+            group.opp_graph.replay();
+        }
     }
     {
         c10::cuda::OptionalCUDAGuard dev_guard(device_.is_cuda() ? std::optional<c10::Device>(device_) : std::nullopt);
@@ -649,12 +711,12 @@ void PPORunner::insert_graph_logic(RolloutGroup& group) {
     group.trunc_gpu.copy_(group.trunc_src, true);
     torch::max_out(group.dones_gpu, group.term_gpu, group.trunc_gpu);
 
-    const bool offloaded = (offload_device_ != device_);
+    const bool offloaded = (buffer_device_ != device_);
     buffer_->insert(
         group.buffer_step_gpu, group.learner_begin,
         offloaded ? group.buf_obs_gpu : group.obs_gpu,
         offloaded ? group.buf_actions_gpu : group.actions_gpu,
-        offloaded ? group.buf_masks_gpu : group.masks_gpu,
+        offloaded ? group.buf_masks_gpu : group.masks_bool_gpu,
         group.rewards_gpu, group.dones_gpu,
         offloaded ? group.buf_log_probs_gpu : group.log_probs_gpu,
         offloaded ? group.buf_values_gpu : group.values_gpu
@@ -681,18 +743,18 @@ void PPORunner::finish_group_step(RolloutGroup& group, size_t step, const env::B
         deferred_obs_.insert(deferred_obs_.end(), row, row + obs_size);
     }
 
-    c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
-    if (offload_device_ != device_) {
+    c10::cuda::OptionalCUDAGuard buf_guard(buffer_device_.is_cuda() ? std::optional<c10::Device>(buffer_device_) : std::nullopt);
+    if (buffer_device_ != device_) {
         if (!group.buf_obs_gpu.defined()) {
-            group.buf_obs_gpu = torch::empty_like(group.obs_gpu, offload_device_);
-            group.buf_actions_gpu = torch::empty_like(group.actions_gpu, offload_device_);
-            group.buf_masks_gpu = torch::empty_like(group.masks_gpu, offload_device_);
-            group.buf_log_probs_gpu = torch::empty_like(group.log_probs_gpu, offload_device_);
-            group.buf_values_gpu = torch::empty_like(group.values_gpu, offload_device_);
+            group.buf_obs_gpu = torch::empty_like(group.obs_gpu, buffer_device_);
+            group.buf_actions_gpu = torch::empty_like(group.actions_gpu, buffer_device_);
+            group.buf_masks_gpu = torch::empty_like(group.masks_bool_gpu, buffer_device_);
+            group.buf_log_probs_gpu = torch::empty_like(group.log_probs_gpu, buffer_device_);
+            group.buf_values_gpu = torch::empty_like(group.values_gpu, buffer_device_);
         }
         group.buf_obs_gpu.copy_(group.obs_gpu, true);
         group.buf_actions_gpu.copy_(group.actions_gpu, true);
-        group.buf_masks_gpu.copy_(group.masks_gpu, true);
+        group.buf_masks_gpu.copy_(group.masks_bool_gpu, true);
         group.buf_log_probs_gpu.copy_(group.log_probs_gpu, true);
         group.buf_values_gpu.copy_(group.values_gpu, true);
     }
@@ -748,7 +810,7 @@ double PPORunner::collect_rollout() {
     };
 
     {
-        c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
+        c10::cuda::OptionalCUDAGuard buf_guard(buffer_device_.is_cuda() ? std::optional<c10::Device>(buffer_device_) : std::nullopt);
         for (const auto& group : rollout_groups_) {
             group->buffer_step = 0;
             group->buffer_step_gpu.zero_();
@@ -774,7 +836,7 @@ double PPORunner::collect_rollout() {
     }
 
     {
-        c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
+        c10::cuda::OptionalCUDAGuard buf_guard(buffer_device_.is_cuda() ? std::optional<c10::Device>(buffer_device_) : std::nullopt);
         for (const auto& group : rollout_groups_) {
             const int64_t device_steps = group->buffer_step_gpu.item<int64_t>();
             if (group->buffer_step != num_steps || device_steps != static_cast<int64_t>(num_steps)) {
@@ -785,7 +847,7 @@ double PPORunner::collect_rollout() {
         }
     }
 
-    // Deferred truncations forward pass for values (critic runs on `device_`, buffer accumulates on `offload_device_`).
+    // Deferred truncations forward pass for values.
     const int64_t n = static_cast<int64_t>(deferred_idx_.size());
     if (n > 0) {
         torch::Tensor truncated_values;
@@ -797,9 +859,9 @@ double PPORunner::collect_rollout() {
             truncated_values = actor_critic_->forward_critic(deferred_obs_gpu).squeeze(-1).to(torch::kFloat32);
         }
 
-        c10::cuda::OptionalCUDAGuard offload_guard(offload_device_.is_cuda() ? std::optional<c10::Device>(offload_device_) : std::nullopt);
-        torch::Tensor deferred_idx_gpu = torch::from_blob(deferred_idx_.data(), n, torch::kInt64).to(offload_device_);
-        torch::Tensor values_on_buf = truncated_values.device() == offload_device_ ? truncated_values : truncated_values.to(offload_device_);
+        c10::cuda::OptionalCUDAGuard buf_guard(buffer_device_.is_cuda() ? std::optional<c10::Device>(buffer_device_) : std::nullopt);
+        torch::Tensor deferred_idx_gpu = torch::from_blob(deferred_idx_.data(), n, torch::kInt64).to(buffer_device_);
+        torch::Tensor values_on_buf = truncated_values.device() == buffer_device_ ? truncated_values : truncated_values.to(buffer_device_);
         buffer_->rewards_.view({-1}).index_add_(0, deferred_idx_gpu, values_on_buf * config_.ppo_cfg.gae_gamma);
     }
     deferred_idx_.clear();
@@ -1134,11 +1196,30 @@ void PPORunner::run_training(int num_updates, const std::atomic<bool>& stop_flag
                 opponent_versions.push_back((*opponent_pool_)[pick].steps);
             }
         }
-        for (size_t slot = 0; slot < opponent_slots_.size(); slot++) {
+        unified_opp_ = false;
+        if (!opponent_slots_.empty()) {
             if (opponent_picks.empty()) {
-                load_opponent_slot(slot, actor_critic_->parameters());
+                unified_opp_ = true;
+                load_opponent_slot(0, actor_critic_->parameters());
+                loaded_slot_steps_[0] = -1;
             } else {
-                load_opponent_slot(slot, (*opponent_pool_)[opponent_picks[slot]].params);
+                unified_opp_ = std::all_of(
+                    opponent_versions.begin(), opponent_versions.end(),
+                    [&](int64_t v) { return v == opponent_versions[0]; }
+                );
+                if (unified_opp_) {
+                    if (loaded_slot_steps_[0] != opponent_versions[0]) {
+                        load_opponent_slot(0, (*opponent_pool_)[opponent_picks[0]].params);
+                        loaded_slot_steps_[0] = opponent_versions[0];
+                    }
+                } else {
+                    for (size_t slot = 0; slot < opponent_slots_.size(); slot++) {
+                        if (loaded_slot_steps_[slot] != opponent_versions[slot]) {
+                            load_opponent_slot(slot, (*opponent_pool_)[opponent_picks[slot]].params);
+                            loaded_slot_steps_[slot] = opponent_versions[slot];
+                        }
+                    }
+                }
             }
         }
 

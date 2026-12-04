@@ -98,39 +98,68 @@ public:
  */
 class MuonOptimizer final : public GraphSafeOptimizer {
 private:
+    struct ShapeGroup {
+        int64_t rows = 0;
+        int64_t cols = 0;
+        std::vector<size_t> indices;
+    };
+
     OptimizerSpec spec_;
     std::vector<std::string> names_;
     std::vector<torch::Tensor> params_;
     std::vector<torch::Tensor> momentum_buffers_;
     std::vector<double> adjusted_lrs_; // lr scaled for each matrix's shape.
+    torch::ScalarType ns_dtype_ = torch::kFloat32;
+    std::vector<ShapeGroup> shape_groups_;
     torch::Tensor lr_scale_;
     // Refilled every step from lr_scale_: each matrix's negated step size and the weight decay factor. In float64, so
     // they round to float32 in the kernels as the scalars they replace did, and scale 1 updates exactly as before.
     std::vector<torch::Tensor> neg_lrs_;
     torch::Tensor decay_;
 
-    // Approximates the nearest semi-orthogonal matrix to `g` with quintic Newton-Schulz (bf16 on Ampere+, fp32 on <sm_80).
-    static torch::Tensor newton_schulz(const torch::Tensor& g, int steps) {
+    // Approximates the nearest semi-orthogonal matrix to `g` with quintic Newton-Schulz.
+    // Normalizes in FP32 first so kFloat16 Tensor Cores on Turing (sm_75) never underflow/overflow on extreme norms.
+    static torch::Tensor newton_schulz_single(const torch::Tensor& x_canon, int steps, torch::ScalarType ns_dtype) {
         constexpr double a = 3.4445, b = -4.7750, c = 2.0315;
-
-        const bool use_bf16 = !g.is_cuda() || at::cuda::getDeviceProperties(g.device().index())->major >= 8;
-        torch::Tensor x = use_bf16 ? g.to(torch::kBFloat16) : g.to(torch::kFloat32);
-        const bool transposed = g.size(0) > g.size(1);
-        if (transposed) x = x.mT();
-        x = x / x.norm().clamp_min(1e-7);
+        torch::Tensor x = (x_canon / x_canon.norm().clamp_min(1e-7f)).to(ns_dtype);
 
         for (int i = 0; i < steps; ++i) {
             const torch::Tensor gram = torch::mm(x, x.mT());
             const torch::Tensor gram_update = torch::addmm(gram, gram, gram, /*beta=*/b, /*alpha=*/c);
             x = torch::addmm(x, gram_update, x, /*beta=*/a);
         }
-        return transposed ? x.mT() : x;
+        return x;
+    }
+
+    static std::vector<torch::Tensor> newton_schulz_batched(
+        const std::vector<torch::Tensor>& canon_matrices,
+        int steps,
+        torch::ScalarType ns_dtype
+    ) {
+        constexpr double a = 3.4445, b = -4.7750, c = 2.0315;
+        torch::Tensor x = torch::stack(canon_matrices, 0);
+        const torch::Tensor norms = x.flatten(1).norm(2, 1).clamp_min(1e-7f).view({-1, 1, 1});
+        x = (x / norms).to(ns_dtype);
+
+        for (int i = 0; i < steps; ++i) {
+            const torch::Tensor gram = torch::bmm(x, x.transpose(1, 2));
+            const torch::Tensor gram_update = torch::baddbmm(gram, gram, gram, /*beta=*/b, /*alpha=*/c);
+            x = torch::baddbmm(x, gram_update, x, /*beta=*/a);
+        }
+        return torch::unbind(x, 0);
     }
 
 public:
     MuonOptimizer(const OptimizerSpec& spec, std::vector<std::string> names, std::vector<torch::Tensor> params,
                   torch::Tensor lr_scale)
         : spec_(spec), names_(std::move(names)), params_(std::move(params)), lr_scale_(std::move(lr_scale)) {
+        if (!params_.empty() && params_[0].is_cuda()) {
+            const int major = at::cuda::getDeviceProperties(params_[0].device().index())->major;
+            ns_dtype_ = major >= 8 ? torch::kBFloat16 : (major >= 7 ? torch::kFloat16 : torch::kFloat32);
+        } else {
+            ns_dtype_ = torch::kBFloat16;
+        }
+
         const auto scalar_opts = lr_scale_.options().dtype(torch::kFloat64);
         decay_ = torch::empty({}, scalar_opts);
         for (size_t i = 0; i < params_.size(); ++i) {
@@ -145,27 +174,62 @@ public:
                 : std::sqrt(std::max(1.0, rows / cols));
             adjusted_lrs_.push_back(spec_.lr * ratio);
             neg_lrs_.push_back(torch::empty({}, scalar_opts));
+
+            const bool transposed = p.size(0) > p.size(1);
+            const int64_t r = transposed ? p.size(1) : p.size(0);
+            const int64_t c = transposed ? p.size(0) : p.size(1);
+            auto it = std::find_if(shape_groups_.begin(), shape_groups_.end(), [&](const ShapeGroup& sg) {
+                return sg.rows == r && sg.cols == c;
+            });
+            if (it == shape_groups_.end()) {
+                shape_groups_.push_back({r, c, {i}});
+            } else {
+                it->indices.push_back(i);
+            }
         }
     }
 
     void step() override {
         torch::NoGradGuard no_grad;
+        if (spec_.weight_decay != 0.0f) {
+            // 1 - lr * scale * wd, computed once for all matrices in this bucket.
+            decay_.copy_(lr_scale_).mul_(-static_cast<double>(spec_.lr) * spec_.weight_decay).add_(1.0);
+        }
+
+        std::vector<torch::Tensor> canon_updates(params_.size());
         for (size_t i = 0; i < params_.size(); ++i) {
-            torch::Tensor& p = params_[i];
-            const torch::Tensor& g = p.grad();
+            const torch::Tensor& g = params_[i].grad();
             torch::Tensor& buf = momentum_buffers_[i];
 
             buf.lerp_(g, 1.0 - spec_.momentum);
             const torch::Tensor update = spec_.nesterov ? g.lerp(buf, spec_.momentum) : buf;
-            const torch::Tensor ortho = newton_schulz(update, spec_.ns_steps);
+            canon_updates[i] = params_[i].size(0) > params_[i].size(1) ? update.mT() : update;
+        }
 
+        std::vector<torch::Tensor> canon_orthos(params_.size());
+        for (const ShapeGroup& group : shape_groups_) {
+            if (group.indices.size() == 1) {
+                const size_t idx = group.indices[0];
+                canon_orthos[idx] = newton_schulz_single(canon_updates[idx], spec_.ns_steps, ns_dtype_);
+            } else {
+                std::vector<torch::Tensor> batch;
+                batch.reserve(group.indices.size());
+                for (const size_t idx : group.indices) {
+                    batch.push_back(canon_updates[idx]);
+                }
+                std::vector<torch::Tensor> out = newton_schulz_batched(batch, spec_.ns_steps, ns_dtype_);
+                for (size_t k = 0; k < group.indices.size(); ++k) {
+                    canon_orthos[group.indices[k]] = std::move(out[k]);
+                }
+            }
+        }
+
+        for (size_t i = 0; i < params_.size(); ++i) {
+            torch::Tensor& p = params_[i];
             if (spec_.weight_decay != 0.0f) {
-                // 1 - lr * scale * wd.
-                decay_.copy_(lr_scale_).mul_(-static_cast<double>(spec_.lr) * spec_.weight_decay).add_(1.0);
                 p.mul_(decay_);
             }
-            // p -= adjusted lr * scale * ortho. addcmul computes in float32 like add's alpha, where multiplying ortho by
-            // the lr first would round the step to ortho's bf16.
+            const torch::Tensor ortho = p.size(0) > p.size(1) ? canon_orthos[i].mT() : canon_orthos[i];
             neg_lrs_[i].copy_(lr_scale_).mul_(-adjusted_lrs_[i]);
             p.addcmul_(ortho, neg_lrs_[i]);
         }

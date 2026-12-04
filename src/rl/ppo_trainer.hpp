@@ -114,6 +114,11 @@ private:
     torch::Tensor flat_stage_grads_;
     torch::Tensor flat_pri_params_;
     torch::Tensor flat_sec_params_;
+    // Half-precision packed buffers halve cross-GPU PCIe transfer bytes without changing master FP32 weights.
+    torch::Tensor flat_sec_grads_comm_;
+    torch::Tensor flat_stage_grads_comm_;
+    torch::Tensor flat_pri_params_comm_;
+    torch::Tensor flat_sec_params_comm_;
 
     // Mini-batch shuffling.
     torch::Tensor batch_indices_;
@@ -176,6 +181,8 @@ private:
         torch::Tensor& out_policy_loss, torch::Tensor& out_approx_kl, torch::Tensor& out_clip_fraction,
         torch::Tensor& out_value_loss, torch::Tensor& out_entropy, torch::Tensor& out_normalized_entropy
     );
+    void pack_primary_params_comm(bool non_blocking);
+    void execute_sec_minibatch_graph_logic();
     void reduce_and_step_graph_logic();
 
 public:

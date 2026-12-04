@@ -28,11 +28,10 @@ constexpr int64_t TCERN_FIXED_DIM = TCERN_BALL_TOTAL_DIM + TCERN_PADS_DIM + TCER
 // NOTE: action_masks is of float type during rollout so the cast is necessary.
 torch::Tensor mask_logits(torch::Tensor logits, const torch::Tensor& action_masks) {
     logits = logits.to(torch::kFloat32);
-    return torch::where(
-        action_masks.to(torch::kBool),
-        logits,
-        torch::tensor(-1e8f, logits.options())
-    );
+    const torch::Tensor bool_masks = action_masks.scalar_type() == torch::kBool
+        ? action_masks
+        : action_masks.to(torch::kBool);
+    return logits.masked_fill(bool_masks.logical_not(), -1e8f);
 }
 
 // Sample with the exponential race: argmax(p / E) with E ~ Exp(1) picks index i with probability p_i.
@@ -76,7 +75,7 @@ struct AutocastOffGuard {
  */
 torch::Tensor run_linear_amp_safe(torch::nn::Linear& linear, const torch::Tensor& x) {
     const bool autocast_enabled = at::autocast::is_autocast_enabled(torch::kCUDA);
-    if (autocast_enabled && x.is_cuda() && linear->weight.size(1) % 2 != 0) {
+    if (autocast_enabled && x.is_cuda() && linear->weight.size(1) % 8 != 0) {
         const auto amp_dtype = at::autocast::get_autocast_dtype(torch::kCUDA);
         const int64_t pad = 8 - linear->weight.size(1) % 8;
         const torch::Tensor bias = linear->bias.defined() ? linear->bias.to(amp_dtype) : torch::Tensor();
@@ -234,11 +233,7 @@ torch::Tensor CrossAttnBlockImpl::forward(torch::Tensor q_in, torch::Tensor kv_t
 
     torch::Tensor scores = torch::matmul(q, k.transpose(-2, -1)) * scale_;
     if (valid_mask.defined()) {
-        scores = torch::where(
-            valid_mask.view({batch, 1, 1, num_kv}),
-            scores,
-            torch::tensor(-1e4f, scores.options())
-        );
+        scores = scores.masked_fill(valid_mask.view({batch, 1, 1, num_kv}).logical_not(), -1e4f);
     }
 
     const torch::Tensor attn = torch::softmax(scores, -1);
@@ -597,11 +592,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ActorCriticImpl::evaluat
     values = values.to(torch::kFloat32);
 
     // NOTE: action_masks is of bool type here so the cast is not needed.
-    torch::Tensor masked_logits = torch::where(
-        action_masks,
-        logits,
-        torch::tensor(-1e8f, logits.options())
-    );
+    torch::Tensor masked_logits = logits.masked_fill(action_masks.logical_not(), -1e8f);
 
     torch::Tensor log_softmax_logits = torch::log_softmax(masked_logits, -1);
     torch::Tensor log_probs = log_softmax_logits.gather(-1, actions.unsqueeze(-1)).squeeze(-1);
