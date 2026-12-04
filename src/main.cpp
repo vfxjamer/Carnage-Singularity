@@ -89,7 +89,7 @@ int main(int argc, char* argv[]) {
     base.target_steps_per_update = 200'000;
     base.num_minibatches = 4;
     base.target_steps_per_agent = 160;
-    base.steps_per_checkpoint = 15'000'000;
+    base.steps_per_checkpoint = 5'000'000;
     base.steps_per_log = 500'000;
 
     base.no_touch_timeout_seconds = 10.0f;
