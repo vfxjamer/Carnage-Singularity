@@ -583,6 +583,10 @@ void PPORunner::unified_opponent_inference_graph_logic(RolloutGroup& group) {
 }
 
 void PPORunner::opponent_inference_graph_logic(RolloutGroup& group) {
+    // Copy the group's entire opponent slice in 2 contiguous H2D DMAs instead of per-slot fragmented copies.
+    group.all_opp_obs_gpu.copy_(group.all_opp_obs_src, true);
+    group.all_opp_masks_gpu.copy_(group.all_opp_masks_src, true);
+
     const at::cuda::CUDAStream opp_main_stream = at::cuda::getCurrentCUDAStream();
     at::cuda::CUDAEvent fork;
     fork.record(opp_main_stream);
@@ -596,8 +600,6 @@ void PPORunner::opponent_inference_graph_logic(RolloutGroup& group) {
         {
             at::cuda::CUDAStreamGuard stream_guard(slot_stream);
             AmpAutocastGuard amp_guard(offload_device_);
-            opp.obs_gpu.copy_(opp.obs_src, true);
-            opp.masks_gpu.copy_(opp.masks_src, true);
             const torch::Tensor opp_actions = opponent_slots_[slot]->sample_action(opp.obs_gpu, opp.masks_gpu);
             opp.actions_cpu.copy_(opp_actions.to(torch::kInt32), true);
         }

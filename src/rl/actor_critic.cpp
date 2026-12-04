@@ -199,6 +199,12 @@ PreLNSwiGLUBlockImpl::PreLNSwiGLUBlockImpl(int64_t dim, int64_t hidden_dim, doub
 
 torch::Tensor PreLNSwiGLUBlockImpl::forward(torch::Tensor x) {
     const torch::Tensor h = run_layernorm_amp_safe(norm, x);
+    if (h.is_cuda() && h.dim() == 2 && h.size(0) >= 2048) {
+        const auto st = h.scalar_type();
+        const torch::Tensor w12 = torch::cat({w1->weight.to(st), w2->weight.to(st)}, 0);
+        auto gates = torch::nn::functional::linear(h, w12).chunk(2, -1);
+        return x + w3->forward(torch::silu(gates[0]) * gates[1]);
+    }
     return x + w3->forward(torch::silu(w1->forward(h)) * w2->forward(h));
 }
 
@@ -228,8 +234,17 @@ torch::Tensor CrossAttnBlockImpl::forward(torch::Tensor q_in, torch::Tensor kv_t
     const torch::Tensor kvn = run_layernorm_amp_safe(kv_norm, kv_tokens);
 
     const torch::Tensor q = q_proj->forward(qn).view({batch, 1, num_heads_, head_dim_}).transpose(1, 2);
-    const torch::Tensor k = k_proj->forward(kvn).view({batch, num_kv, num_heads_, head_dim_}).transpose(1, 2);
-    const torch::Tensor v = v_proj->forward(kvn).view({batch, num_kv, num_heads_, head_dim_}).transpose(1, 2);
+    torch::Tensor k, v;
+    if (kvn.is_cuda() && batch >= 2048) {
+        const auto st = kvn.scalar_type();
+        const torch::Tensor wkv = torch::cat({k_proj->weight.to(st), v_proj->weight.to(st)}, 0);
+        auto kv = torch::nn::functional::linear(kvn, wkv).chunk(2, -1);
+        k = kv[0].view({batch, num_kv, num_heads_, head_dim_}).transpose(1, 2);
+        v = kv[1].view({batch, num_kv, num_heads_, head_dim_}).transpose(1, 2);
+    } else {
+        k = k_proj->forward(kvn).view({batch, num_kv, num_heads_, head_dim_}).transpose(1, 2);
+        v = v_proj->forward(kvn).view({batch, num_kv, num_heads_, head_dim_}).transpose(1, 2);
+    }
 
     torch::Tensor scores = torch::matmul(q, k.transpose(-2, -1)) * scale_;
     if (valid_mask.defined()) {
@@ -237,7 +252,8 @@ torch::Tensor CrossAttnBlockImpl::forward(torch::Tensor q_in, torch::Tensor kv_t
     }
 
     const torch::Tensor attn = torch::softmax(scores, -1);
-    const torch::Tensor ctx = torch::matmul(attn, v).transpose(1, 2).contiguous().view({batch, d_model_});
+    // Query length is 1, so (batch, num_heads_, 1, head_dim_) flattens zero-copy to (batch, d_model_).
+    const torch::Tensor ctx = torch::matmul(attn, v).reshape({batch, d_model_});
     torch::Tensor out = out_proj->forward(ctx);
     if (valid_mask.defined()) {
         out = out * valid_mask.any(-1, /*keepdim=*/true).to(out.dtype());
@@ -460,11 +476,13 @@ torch::Tensor ActorCriticImpl::forward_tcern_shared(torch::Tensor obs) {
 
     torch::Tensor car_proj = shared_car_proj_->forward(cars_raw);
     if (tcern_num_teammates_ > 0) {
-        const torch::Tensor tm = car_proj.narrow(1, 0, tcern_num_teammates_) + shared_teammate_role_.view({1, 1, -1});
-        const torch::Tensor op = car_proj.narrow(1, tcern_num_teammates_, tcern_num_opponents_) + shared_opponent_role_.view({1, 1, -1});
-        car_proj = torch::cat({tm, op}, 1);
+        const torch::Tensor role = torch::cat({
+            shared_teammate_role_.unsqueeze(0).expand({tcern_num_teammates_, -1}),
+            shared_opponent_role_.unsqueeze(0).expand({tcern_num_opponents_, -1})
+        }, 0).unsqueeze(0).to(car_proj.dtype());
+        car_proj = car_proj + role;
     } else {
-        car_proj = car_proj + shared_opponent_role_.view({1, 1, -1});
+        car_proj = car_proj + shared_opponent_role_.to(car_proj.dtype()).view({1, 1, -1});
     }
     const torch::Tensor duel_ctx = shared_car_attn_->forward(ego_feat, car_proj, car_valid);
 
@@ -597,7 +615,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ActorCriticImpl::evaluat
     torch::Tensor log_softmax_logits = torch::log_softmax(masked_logits, -1);
     torch::Tensor log_probs = log_softmax_logits.gather(-1, actions.unsqueeze(-1)).squeeze(-1);
 
-    torch::Tensor probs = torch::softmax(masked_logits, -1);
+    torch::Tensor probs = log_softmax_logits.exp();
     torch::Tensor p_log_p = probs * log_softmax_logits;
 
     p_log_p = torch::nan_to_num(p_log_p, 0.0f);

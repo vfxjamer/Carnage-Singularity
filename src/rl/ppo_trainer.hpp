@@ -7,6 +7,7 @@
 #include <torch/torch.h>
 #include <ATen/autocast_mode.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/CUDAGraph.h>
 
 #include <memory>
@@ -119,6 +120,10 @@ private:
     std::vector<torch::Tensor> grads_;
     std::vector<torch::Tensor> sec_grads_;
     std::vector<torch::Tensor> stage_grads_;
+    std::vector<torch::Tensor> pri_param_views_;
+    std::vector<torch::Tensor> sec_param_views_;
+    std::vector<torch::Tensor> pri_flat_grad_vec_;
+    std::vector<torch::Tensor> stage_flat_grad_vec_;
     torch::Tensor flat_pri_grads_;
     torch::Tensor flat_sec_grads_;
     torch::Tensor flat_stage_grads_;
@@ -182,10 +187,19 @@ private:
     torch::Tensor sec_normalized_entropy_;
 
     void graph_safe_clip_grad_norm(const std::vector<torch::Tensor>& grads, float max_norm);
+    void setup_mb_buffers(int64_t mb_size, int64_t obs_dim, int64_t mask_dim, torch::Device buf_dev);
+    void clear_mb_buffers();
+    void copy_minibatch_inputs(
+        const torch::Tensor& mb_inds, const torch::Tensor& b_obs, const torch::Tensor& b_actions,
+        const torch::Tensor& b_action_masks, const torch::Tensor& b_log_probs,
+        const torch::Tensor& b_advantages, const torch::Tensor& b_returns,
+        torch::Device buf_dev, bool has_pending_step_event, at::cuda::CUDAEvent* step_done_0
+    );
+    void capture_active_graphs(bool capture_dual);
     [[nodiscard]] std::vector<std::pair<std::string, torch::Tensor>> optimizer_state() const;
 
     void forward_backward_on(
-        ActorCritic& model, std::vector<torch::Tensor>& params, torch::Device dev,
+        ActorCritic& model, torch::Tensor& flat_grads, torch::Device dev,
         const torch::Tensor& loss_scale,
         const torch::Tensor& mb_obs, const torch::Tensor& mb_actions, const torch::Tensor& mb_masks,
         const torch::Tensor& mb_old_log_probs, const torch::Tensor& mb_advantages, const torch::Tensor& mb_returns,

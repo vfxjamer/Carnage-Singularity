@@ -86,10 +86,11 @@ int main(int argc, char* argv[]) {
     base.ac_cfg.critic_layers = { 576 };
     base.ac_cfg.use_layer_norm = true;
 
-    // Dual-T4 Kaggle rollout & batch setup (25k minibatch throughout = 12.5k rows/GPU under data-parallel split).
+    // Dual-T4 Kaggle rollout & batch setup (25k minibatch throughout; 4 workers + 40 steps/agent halves rollout GPU syncs).
     base.target_steps_per_update = 50'000;
     base.num_minibatches = 2;
-    base.target_steps_per_agent = 80;
+    base.target_steps_per_agent = 40;
+    base.num_threads = 4;
     base.steps_per_checkpoint = 5'000'000;
     base.steps_per_log = 500'000;
 
