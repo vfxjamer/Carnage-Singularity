@@ -111,7 +111,7 @@ int main(int argc, char* argv[]) {
 
     // Phase 1 learning rate 2e-4 across Muon 2D weights and AdamW stems/heads/vectors.
     base.ppo_cfg.optimizer = OptimizerConfig::muon(2e-4f, 2e-4f, 0.01f);
-    base.ppo_cfg.epochs = 2;
+    base.ppo_cfg.epochs = 1;
     base.ppo_cfg.clip_ratio = 0.20f;
     base.ppo_cfg.value_coef = 0.50f;
     base.ppo_cfg.max_grad_norm = 0.50f;
