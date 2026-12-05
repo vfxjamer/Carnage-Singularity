@@ -180,12 +180,12 @@ struct VisSession {
             if (const auto saved_cfg = rl::read_model_config(resolved)) {
                 cfg = *saved_cfg;
             } else {
-                cfg.network.use_tcern = true;
+                cfg.network.use_tcern = false;
                 cfg.network.obs_size = 319;
                 cfg.network.action_size = 90;
-                cfg.network.shared_layers = {512};
-                cfg.network.actor_layers = {512};
-                cfg.network.critic_layers = {576};
+                cfg.network.shared_layers = {1280, 1280, 1024};
+                cfg.network.actor_layers = {768, 512};
+                cfg.network.critic_layers = {1024, 768};
                 cfg.network.use_layer_norm = true;
                 cfg.max_players_per_team = 3;
                 cfg.ticks_per_step = 8;
@@ -214,12 +214,12 @@ struct VisSession {
 
     void ensure_default_policy() {
         if (policy.get() != nullptr) return;
-        model_cfg.network.use_tcern = true;
+        model_cfg.network.use_tcern = false;
         model_cfg.network.obs_size = 319;
         model_cfg.network.action_size = 90;
-        model_cfg.network.shared_layers = {512};
-        model_cfg.network.actor_layers = {512};
-        model_cfg.network.critic_layers = {576};
+        model_cfg.network.shared_layers = {1280, 1280, 1024};
+        model_cfg.network.actor_layers = {768, 512};
+        model_cfg.network.critic_layers = {1024, 768};
         model_cfg.network.use_layer_norm = true;
         model_cfg.max_players_per_team = 3;
         model_cfg.ticks_per_step = 8;

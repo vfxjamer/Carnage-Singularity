@@ -79,11 +79,11 @@ int main(int argc, char* argv[]) {
     base.num_envs = cli_num_envs; // 0 = auto-sized from target_steps_per_agent per stage.
     base.num_threads = 0;
 
-    // Custom TCERN architecture (Ego + BallTraj Cross-Attn + Car Cross-Attn + Pre-LN SwiGLU ResNet; ~13.29M total).
-    base.ac_cfg.use_tcern = true;
-    base.ac_cfg.shared_layers = { 512 };
-    base.ac_cfg.actor_layers  = { 512 };
-    base.ac_cfg.critic_layers = { 576 };
+    // Default Buta-PPO MLP architecture (shared trunk + branched actor/critic MLPs).
+    base.ac_cfg.use_tcern = false;
+    base.ac_cfg.shared_layers = { 1280, 1280, 1024 };
+    base.ac_cfg.actor_layers  = { 768, 512 };
+    base.ac_cfg.critic_layers = { 1024, 768 };
     base.ac_cfg.use_layer_norm = true;
 
     // Dual-T4 Kaggle rollout & batch setup (25k minibatch throughout; 4 workers + 40 steps/agent halves rollout GPU syncs).
