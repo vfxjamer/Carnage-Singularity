@@ -20,5 +20,9 @@ std::unique_ptr<RewardFunction> create_supersonic_speed_reward();
 std::unique_ptr<RewardFunction> create_supersonic_boost_waste_reward();
 std::unique_ptr<RewardFunction> create_grounded_idle_reward(int min_idle_ticks = 16);
 std::unique_ptr<RewardFunction> create_air_touch_reward(float max_air_time = 1.75f, float subsequent_scale = 5.0f / 15.0f);
+std::unique_ptr<RewardFunction> create_save_boost_reward(float exponent = 0.5f);
+std::unique_ptr<RewardFunction> create_touch_ball_tick_decay_reward(float full_recovery_ticks = 120.0f);
+std::unique_ptr<RewardFunction> create_wave_dash_reward();
+std::unique_ptr<RewardFunction> create_wall_wave_dash_reward();
 
-} // namespace buta_ppo::reward 
+} // namespace buta_ppo::reward

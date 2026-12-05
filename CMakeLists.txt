@@ -90,6 +90,9 @@ if(BUILD_RUST_BRIDGE)
         src/reward/supersonic_boost_waste.cpp
         src/reward/grounded_idle.cpp
         src/reward/air_touch.cpp
+        src/reward/save_boost.cpp
+        src/reward/touch_ball_tick_decay.cpp
+        src/reward/wavedash.cpp
         src/rl/rating.cpp
         src/rl/eval_ledger.cpp
         src/rl/rollout_buffer.cpp
