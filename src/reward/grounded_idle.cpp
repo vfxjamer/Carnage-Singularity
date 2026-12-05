@@ -36,7 +36,8 @@ public:
 
             const auto& car = current_state.cars[id];
             const auto& prev_car = previous_state.cars[id];
-            if (car.is_demoed || prev_car.is_demoed || !car.is_on_ground) {
+            constexpr float AIRBORNE_Z = 85.0f;
+            if (car.is_demoed || prev_car.is_demoed || (!car.is_on_ground && car.phys.pos[2] >= AIRBORNE_Z)) {
                 idle_streak_[id] = 0;
                 continue;
             }

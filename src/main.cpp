@@ -97,12 +97,13 @@ int main(int argc, char* argv[]) {
     base.no_touch_timeout_seconds = 10.0f;
     base.episode_time_limit_seconds = 120.0f;
 
-    // Phase 1 rewards only (0 -> 110M inside 120B total 1v1 budget; 3v3 obs space maintained via max_players_per_team = 3).
+    // Phase 1 rewards (0 -> 110M; Air scaled down and guarded against floor-turtle farming + GroundedIdle active).
     base.reward_entries = {
         {"TouchBall", create_touch_ball_reward(), 50.0f},
         {"VelocityToBall", create_velocity_to_ball_reward(), 5.0f},
         {"FaceBall", create_face_ball_reward(), 1.0f},
-        {"Air", create_air_reward(), 0.15f}
+        {"Air", create_air_reward(), 0.005f},
+        {"GroundedIdle", create_grounded_idle_reward(16), 0.05f}
     };
 
     base.metric_entries = {
@@ -161,16 +162,17 @@ int main(int argc, char* argv[]) {
                     {create_random_state_setter(true, true, true), 0.25f},
                     {create_random_state_setter(true, true, false), 0.25f}
                 };
-                // Replace Phase 1 rewards (drop FaceBall & VelocityToBall) with Phase 2 reward stack; same hyperparams.
+                // Replace Phase 1 rewards with balanced Phase 2 stack (adds VelocityBallToGoal, prevents Air/turtle farming).
                 c.reward_entries = {
-                    {"TouchBall", create_consecutive_touch_reward(0.10f), 1.0f},
-                    {"Air", create_air_reward(), 0.15f},
+                    {"TouchBall", create_consecutive_touch_reward(0.10f), 2.0f},
+                    {"VelocityBallToGoal", create_velocity_ball_to_goal_reward(), 1.0f},
+                    {"Air", create_air_reward(), 0.001f},
                     {"Goal", create_goal_reward(), 40.0f, {.opp_scale = 1.0f}},
                     {"GoalSpeed", create_goal_speed_reward(216.0f), 45.0f},
                     {"BoostPickup", create_boost_pickup_reward(1.12f), 5.0f},
                     {"SupersonicSpeed", create_supersonic_speed_reward(), 0.002f},
                     {"SupersonicBoostWaste", create_supersonic_boost_waste_reward(), 0.2f},
-                    {"GroundedIdle", create_grounded_idle_reward(16), 0.02f},
+                    {"GroundedIdle", create_grounded_idle_reward(16), 0.05f},
                     {"AirTouch", create_air_touch_reward(1.75f, 5.0f / 15.0f), 15.0f}
                 };
                 c.ppo_cfg.gae_gamma = 0.990f;
