@@ -81,9 +81,9 @@ int main(int argc, char* argv[]) {
 
     // Default Buta-PPO MLP architecture (shared trunk + branched actor/critic MLPs).
     base.ac_cfg.use_tcern = false;
-    base.ac_cfg.shared_layers = { 1280, 1280, 1024 };
-    base.ac_cfg.actor_layers  = { 768, 512 };
-    base.ac_cfg.critic_layers = { 1024, 768 };
+    base.ac_cfg.shared_layers = { 1536, 1536, 1280 };
+    base.ac_cfg.actor_layers  = { 896, 640 };
+    base.ac_cfg.critic_layers = { 1280, 896 };
     base.ac_cfg.use_layer_norm = true;
 
     // Dual-T4 Kaggle rollout & batch setup (25k minibatch throughout; 4 workers + 40 steps/agent halves rollout GPU syncs).
