@@ -12,6 +12,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BUILD_RUST_BRIDGE "Build the Rust bridge via Cargo" ON)
+option(BUILD_TRAINING "Build the GPU training executable (buta_ppo)" ON)
+option(BUILD_VISUALIZER "Build the 3D web visualizer (buta_vis)" ON)
 
 # Find LibTorch from the LIBTORCH environment variable. The path is cached on configure, so later builds don't need it set.
 if(DEFINED ENV{LIBTORCH})
@@ -31,7 +33,7 @@ endif()
 # Catch the common LibTorch setup mistakes with a clear message, before LibTorch's own config reports them confusingly.
 include(cmake/libtorch_checks.cmake)
 buta_ppo_check_libtorch_release()
-if(BUILD_RUST_BRIDGE)
+if(BUILD_RUST_BRIDGE AND BUILD_TRAINING)
     buta_ppo_check_training_setup()
 endif()
 
@@ -61,6 +63,7 @@ if(BUILD_RUST_BRIDGE)
         COMMENT "Compiling Rust FFI cdylib via Cargo..."
     )
 
+    if(BUILD_TRAINING)
     # Define the C++ executable.
     add_executable(buta_ppo 
         src/main.cpp
@@ -170,6 +173,59 @@ if(BUILD_RUST_BRIDGE)
 
     # Ensure Cargo builds the Rust library.
     add_dependencies(buta_ppo cargo_build)
+    endif()
+
+    if(BUILD_VISUALIZER)
+        add_executable(buta_vis
+            src/vis/visualizer_main.cpp
+            src/vis/ws_server.cpp
+            src/action/default_action.cpp
+            src/obs/default_obs.cpp
+            src/external/nexto/nexto_bot.cpp
+            src/external/nexto/nexto_net.cpp
+            src/rl/actor_critic.cpp
+            src/state/default_kickoff.cpp
+            src/state/random_state.cpp
+            src/state/eval_kickoff.cpp
+        )
+        if(WIN32)
+            target_sources(buta_vis PRIVATE
+                src/platform/process_windows.cpp
+                src/platform/timing_windows.cpp
+            )
+            target_link_libraries(buta_vis PRIVATE
+                ${LIBTORCH_DIR}/lib/torch_cpu.lib
+                ${LIBTORCH_DIR}/lib/c10.lib
+                ${RUST_LIB}
+                ws2_32
+            )
+            target_compile_options(buta_vis PRIVATE /W3 /O2 /EHsc /utf-8 /bigobj)
+            target_compile_definitions(buta_vis PRIVATE _CRT_SECURE_NO_WARNINGS)
+        else()
+            target_sources(buta_vis PRIVATE
+                src/platform/process_linux.cpp
+                src/platform/timing_linux.cpp
+            )
+            target_link_libraries(buta_vis PRIVATE
+                ${LIBTORCH_DIR}/lib/libtorch_cpu.so
+                ${LIBTORCH_DIR}/lib/libc10.so
+                ${RUST_LIB}
+                pthread
+            )
+            target_compile_options(buta_vis PRIVATE -Wall -Wextra -O3 -pthread)
+        endif()
+        target_include_directories(buta_vis PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        target_include_directories(buta_vis SYSTEM PRIVATE ${TORCH_INCLUDE_DIRS})
+        set_target_properties(buta_vis PROPERTIES
+            BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_RPATH "$ORIGIN"
+            MSVC_RUNTIME_LIBRARY "MultiThreadedDLL"
+        )
+        add_dependencies(buta_vis cargo_build)
+    endif()
 
     # Windows has no rpath: a program finds its DLLs next to itself (or on PATH). So LibTorch's DLLs (about 3 GB for a
     # CUDA build) and the bridge's are copied into the build directory, where Ninja puts buta_ppo.exe. Each is copied
