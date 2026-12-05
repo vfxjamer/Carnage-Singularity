@@ -162,6 +162,7 @@ public:
 
     // Whether there's no anchor yet, so the next `run` makes the learner the first one.
     [[nodiscard]] bool empty() const { return anchors_.empty(); }
+    [[nodiscard]] const EvalLedger& ledger() const { return ledger_; }
 
 private:
     EvalConfig config_;

@@ -475,6 +475,8 @@ void VecEnv::update_telemetry_breakdowns() {
             auto& aggregate_ref = aggregate_reward_breakdown_[name];
             aggregate_ref.raw += accumulation.raw;
             aggregate_ref.magnitude += accumulation.magnitude;
+            aggregate_ref.samples += accumulation.samples;
+            aggregate_ref.fired += accumulation.fired;
         }
 
         for (const auto& [name, accumulation] : env_metric_breakdown) {

@@ -343,6 +343,14 @@ private:
     // Evaluation gauntlets. Null when evaluation is off, and in render and benchmark runs.
     std::unique_ptr<Gauntlet> gauntlet_;
     int64_t next_eval_step_{0};
+    struct LatestElo {
+        size_t team_size = 0;
+        double elo = 0.0;
+        double std_error = 0.0;
+        int64_t step = 0;
+    };
+    std::vector<LatestElo> latest_elos_;
+    std::string checkpoint_dir_;
 
     /**
      * @brief Runs a gauntlet on the current learner, then logs and prints its results.

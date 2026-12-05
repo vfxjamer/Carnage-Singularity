@@ -121,7 +121,7 @@ int main(int argc, char* argv[]) {
 
     base.pfsp_cfg.envs = 0.30f;
     base.pfsp_cfg.versions = 5;
-    base.eval_cfg.steps_per_eval = 50'000'000;
+    base.eval_cfg.steps_per_eval = 5'000'000;
     base.stop_condition = [](const TelemetryPoint& tp, const RunnerConfig&) -> std::optional<std::string> {
         for (const char* tag : {"Loss/Policy", "Loss/Value", "Loss/Entropy", "Value/Explained_Variance"}) {
             if (const auto v = tp.find(tag); v.has_value() && !std::isfinite(*v)) {

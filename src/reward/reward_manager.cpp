@@ -165,6 +165,10 @@ void RewardManager::end_step(std::vector<float>& rewards, std::optional<ffi::Tea
             if (tracked) {
                 entry.accumulate.raw += raw[a];
                 entry.accumulate.magnitude += std::abs(received[a]);
+                entry.accumulate.samples++;
+                if (std::abs(received[a]) > 1e-9f || std::abs(raw[a]) > 1e-9f) {
+                    entry.accumulate.fired++;
+                }
             }
         }
     }

@@ -42,6 +42,22 @@ constexpr const char* POOL_DIR_SUFFIX = "_pool";
 // Suffix of the Evaluation pool's directory.
 constexpr const char* EVAL_DIR_SUFFIX = "_eval";
 
+void append_csv_rows(const fs::path& path, const std::string& header, const std::string& rows) {
+    if (rows.empty()) return;
+    std::error_code ec;
+    if (!path.parent_path().empty()) {
+        fs::create_directories(path.parent_path(), ec);
+    }
+    const bool write_header = !fs::exists(path, ec) || fs::file_size(path, ec) == 0;
+    std::ofstream out(path, std::ios::app);
+    if (!out) return;
+    if (write_header) {
+        out << header;
+    }
+    out << rows;
+    out.flush();
+}
+
 /**
  * @brief Converts an episode limit in seconds to physics ticks, 120 per second. 0 stays 0, which turns it off.
  *
@@ -1038,6 +1054,15 @@ void PPORunner::write_log_window() {
     // Rewards and metrics accumulated inside the envs since the last log.
     vec_env_->update_telemetry_breakdowns();
     // Components are the raw values, before the reward options. Magnitudes are the absolute values the agents received.
+    struct RewardSummaryRow {
+        std::string name;
+        double mean_raw = 0.0;
+        double mean_mag = 0.0;
+        double fire_pct = 0.0;
+        double share_pct = 0.0;
+        uint64_t fired = 0;
+    };
+    std::vector<RewardSummaryRow> reward_rows;
     double total_raw = 0.0;
     double total_magnitude = 0.0;
     for (const auto& [name, accumulation] : vec_env_->get_reward_breakdown()) {
@@ -1045,6 +1070,18 @@ void PPORunner::write_log_window() {
         total_magnitude += accumulation.magnitude;
         log_scalar("Reward_Components/" + name, global_step_, static_cast<float>(accumulation.raw / steps));
         log_scalar("Reward_Magnitude/" + name, global_step_, static_cast<float>(accumulation.magnitude / steps));
+        const double fire_pct = accumulation.samples > 0
+            ? (100.0 * static_cast<double>(accumulation.fired) / static_cast<double>(accumulation.samples))
+            : 0.0;
+        log_scalar("Reward_Fire_Rate/" + name, global_step_, static_cast<float>(fire_pct));
+        reward_rows.push_back({
+            name,
+            accumulation.raw / steps,
+            accumulation.magnitude / steps,
+            fire_pct,
+            0.0,
+            accumulation.fired
+        });
     }
     log_scalar("Reward/Mean_Step", global_step_, static_cast<float>(total_raw / steps));
     log_scalar("Reward/Mean_Abs_Step", global_step_, static_cast<float>(total_magnitude / steps));
@@ -1053,6 +1090,73 @@ void PPORunner::write_log_window() {
     if (total_magnitude > 0.0) {
         for (const auto& [name, accumulation] : vec_env_->get_reward_breakdown()) {
             log_scalar("Reward_Share/" + name, global_step_, static_cast<float>(accumulation.magnitude / total_magnitude));
+        }
+        for (auto& row : reward_rows) {
+            const auto& acc = vec_env_->get_reward_breakdown().at(row.name);
+            row.share_pct = 100.0 * (acc.magnitude / total_magnitude);
+        }
+    }
+    std::sort(reward_rows.begin(), reward_rows.end(), [](const RewardSummaryRow& a, const RewardSummaryRow& b) {
+        if (a.share_pct != b.share_pct) return a.share_pct > b.share_pct;
+        if (a.fire_pct != b.fire_pct) return a.fire_pct > b.fire_pct;
+        return a.name < b.name;
+    });
+
+    {
+        const std::ios_base::fmtflags prev_flags = std::cout.flags();
+        const std::streamsize prev_prec = std::cout.precision();
+        std::cout << "[Telemetry @ " << global_step_ << " steps]\n";
+        if (!latest_elos_.empty()) {
+            std::cout << " | Elo:     ";
+            for (size_t i = 0; i < latest_elos_.size(); ++i) {
+                const auto& e = latest_elos_[i];
+                std::cout << (i == 0 ? "" : ", ") << e.team_size << "v" << e.team_size << " "
+                          << std::fixed << std::setprecision(1) << e.elo << " +- " << e.std_error
+                          << " (at " << e.step << " steps)";
+            }
+            std::cout << "\n";
+        } else if (gauntlet_) {
+            std::cout << " | Elo:     pending first evaluation\n";
+        }
+
+        std::vector<std::string> unfired;
+        bool printed_header = false;
+        std::ostringstream csv_rows;
+        csv_rows << std::fixed << std::setprecision(6);
+        for (const auto& row : reward_rows) {
+            csv_rows << global_step_ << ',' << row.name << ',' << row.mean_raw << ','
+                     << row.mean_mag << ',' << row.fire_pct << ',' << row.share_pct << '\n';
+            if (row.fired == 0) {
+                unfired.push_back(row.name);
+                continue;
+            }
+            std::cout << (printed_header ? " |          " : " | Fired:   ")
+                      << std::left << std::setw(22) << row.name << std::right
+                      << " mean=" << std::showpos << std::fixed << std::setprecision(6) << std::setw(10) << row.mean_raw
+                      << std::noshowpos
+                      << "  fire=" << std::setprecision(2) << std::setw(6) << row.fire_pct << "%"
+                      << "  share=" << std::setprecision(1) << std::setw(5) << row.share_pct << "%\n";
+            printed_header = true;
+        }
+        if (!printed_header) {
+            std::cout << " | Fired:   none (0 rewards fired in window)\n";
+        }
+        if (!unfired.empty()) {
+            std::cout << " | Unfired: ";
+            for (size_t i = 0; i < unfired.size(); ++i) {
+                std::cout << (i == 0 ? "" : ", ") << unfired[i];
+            }
+            std::cout << "\n";
+        }
+        std::cout.flags(prev_flags);
+        std::cout.precision(prev_prec);
+
+        if (!checkpoint_dir_.empty()) {
+            append_csv_rows(
+                fs::path(checkpoint_dir_) / (config_.bot_name + "_rewards.csv"),
+                "step,reward,mean_per_step,mean_abs_per_step,fire_percent,share_percent\n",
+                csv_rows.str()
+            );
         }
     }
 
@@ -1500,9 +1604,33 @@ void PPORunner::run_evaluation() {
     flush_log();
     std::cout << " | Eval Time:   " << std::fixed << std::setprecision(2) << result.seconds << "s"
               << (result.promoted ? ", the learner is now an anchor" : "") << std::defaultfloat << "\n";
+
+    latest_elos_.clear();
+    std::ostringstream elo_rows;
+    elo_rows << std::fixed << std::setprecision(3);
+    for (const EvalSizeResult& size : result.sizes) {
+        latest_elos_.push_back({size.team_size, size.elo, size.elo_std_error, global_step_});
+        elo_rows << global_step_ << ',' << size.team_size << "v" << size.team_size << ','
+                 << size.elo << ',' << size.elo_std_error << ','
+                 << size.wins << ',' << size.losses << ',' << size.draws << ',';
+        if (size.nexto_beta) {
+            elo_rows << *size.nexto_beta << ',' << size.nexto_score;
+        } else {
+            elo_rows << ',';
+        }
+        elo_rows << '\n';
+    }
+    if (!checkpoint_dir_.empty()) {
+        append_csv_rows(
+            fs::path(checkpoint_dir_) / (config_.bot_name + "_elo.csv"),
+            "step,mode,elo,std_error,wins,losses,draws,nexto_beta,nexto_score\n",
+            elo_rows.str()
+        );
+    }
 }
 
 void PPORunner::run(int num_updates, const std::atomic<bool>& stop_flag, const std::string& checkpoint_dir) {
+    checkpoint_dir_ = checkpoint_dir;
     if (config_.benchmark) {
         run_benchmark(stop_flag);
         return;
@@ -1520,6 +1648,26 @@ void PPORunner::run(int num_updates, const std::atomic<bool>& stop_flag, const s
 
     if (gauntlet_) {
         gauntlet_->open(fs::path(checkpoint_dir) / (config_.bot_name + EVAL_DIR_SUFFIX), global_step_);
+        constexpr double ELO_PER_RATING = 400.0 / 2.30258509299404568402;
+        latest_elos_.clear();
+        std::unordered_map<int, EvalLedger::Rating> newest;
+        for (const auto& r : gauntlet_->ledger().ratings()) {
+            auto it = newest.find(r.team_size);
+            if (it == newest.end() || r.learner_steps >= it->second.learner_steps) {
+                newest[r.team_size] = r;
+            }
+        }
+        for (const auto& [team_size, r] : newest) {
+            latest_elos_.push_back({
+                static_cast<size_t>(team_size),
+                r.rating * ELO_PER_RATING,
+                r.std_error * ELO_PER_RATING,
+                r.learner_steps
+            });
+        }
+        std::sort(latest_elos_.begin(), latest_elos_.end(), [](const LatestElo& a, const LatestElo& b) {
+            return a.team_size < b.team_size;
+        });
     }
 
     if (config_.render) {

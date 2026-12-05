@@ -123,6 +123,9 @@ struct RewardAccumulation {
     double raw = 0.0;
     // Sum of the absolute per-step values the agents received, after the transforms.
     double magnitude = 0.0;
+    // Learner-agent steps recorded and steps with non-zero reward.
+    uint64_t samples = 0;
+    uint64_t fired = 0;
 };
 
 struct RewardEntry {
