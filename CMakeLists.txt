@@ -200,7 +200,7 @@ if(BUILD_RUST_BRIDGE)
                 ws2_32
             )
             target_compile_options(buta_vis PRIVATE /W3 /O2 /EHsc /utf-8 /bigobj)
-            target_compile_definitions(buta_vis PRIVATE _CRT_SECURE_NO_WARNINGS)
+            target_compile_definitions(buta_vis PRIVATE _CRT_SECURE_NO_WARNINGS BUTA_CPU_ONLY)
         else()
             target_sources(buta_vis PRIVATE
                 src/platform/process_linux.cpp
@@ -213,6 +213,7 @@ if(BUILD_RUST_BRIDGE)
                 pthread
             )
             target_compile_options(buta_vis PRIVATE -Wall -Wextra -O3 -pthread)
+            target_compile_definitions(buta_vis PRIVATE BUTA_CPU_ONLY)
         endif()
         target_include_directories(buta_vis PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include

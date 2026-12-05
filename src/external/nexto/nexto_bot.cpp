@@ -7,9 +7,11 @@
 #include "nexto_bot.hpp"
 
 #include <ATen/Context.h>
+#if !defined(BUTA_CPU_ONLY)
 #include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAGuard.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -302,9 +304,11 @@ NextoBot::NextoBot(const std::string& model_path, const NextoOptions& options)
     m.net->load_from_torchscript(m.module);
     m.net->eval();
     m.net->to(m.device);
+#if !defined(BUTA_CPU_ONLY)
     if (m.device.is_cuda()) {
         m.stream = c10::cuda::getStreamFromPool(false, m.device.index());
     }
+#endif
 
     // Check the model's output on a 1v1 obs.
     std::vector<float> obs(obs_size(2), 0.0f);
@@ -354,6 +358,10 @@ torch::Tensor NextoBot::run_torchscript(const torch::Tensor& query, const torch:
 }
 
 torch::Tensor NextoBot::run_cuda(const float* obs, int64_t count, int64_t entities) {
+#if defined(BUTA_CPU_ONLY)
+    (void)obs; (void)count; (void)entities;
+    throw std::runtime_error("NextoBot::run_cuda is unavailable in CPU-only visualizer builds.");
+#else
     Model& m = *model_;
     const int64_t obs_floats = static_cast<int64_t>(QUERY_SIZE) + entities * static_cast<int64_t>(ENTITY_SIZE);
     const int64_t floats = count * obs_floats;
@@ -385,8 +393,10 @@ torch::Tensor NextoBot::run_cuda(const float* obs, int64_t count, int64_t entiti
     logits.copy_(m.net->forward(query, entity), true);
     m.stream->synchronize();
     return logits;
+#endif
 }
 
+#if !defined(BUTA_CPU_ONLY)
 /**
  * @brief Nexto's network as CUDA graphs, for evaluation: see `make_batch_runner`.
  */
@@ -506,12 +516,15 @@ private:
         }
     }
 };
+#endif
 
 std::unique_ptr<ExternalBatchRunner> NextoBot::make_batch_runner(const std::map<size_t, size_t>& max_batch) {
-    if (!model_->device.is_cuda()) {
-        return ExternalBot::make_batch_runner(max_batch);
+#if !defined(BUTA_CPU_ONLY)
+    if (model_->device.is_cuda()) {
+        return std::make_unique<GraphRunner>(model_, max_batch);
     }
-    return std::make_unique<GraphRunner>(model_, max_batch);
+#endif
+    return ExternalBot::make_batch_runner(max_batch);
 }
 
 std::unique_ptr<ExternalController> NextoBot::make_controller(uint32_t car_id) const {
